@@ -1,0 +1,8 @@
+# Build outputs & local user config
+dist/
+*.bak-*
+*.log
+*.tmp
+.vs/
+bin/
+obj/
