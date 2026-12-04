@@ -34,11 +34,30 @@ namespace LogiLite
             using (var mutex = new Mutex(true, "Local\\LogiLite_SingleInstance_Mutex", out createdNew))
             {
                 if (!createdNew)
+                {
+                    // Signal existing instance to pop open its flyout instead of silently doing nothing
+                    try
+                    {
+                        using (var showEvent = EventWaitHandle.OpenExisting("Local\\LogiLite_ShowFlyout_Event"))
+                            showEvent.Set();
+                    }
+                    catch { }
                     return 0;
+                }
 
                 var app = new Application
                 {
                     ShutdownMode = ShutdownMode.OnExplicitShutdown
+                };
+
+                app.DispatcherUnhandledException += (s, e) =>
+                {
+                    LogCrash("UI", e.Exception);
+                    e.Handled = true;
+                };
+                AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                {
+                    LogCrash("BG", e.ExceptionObject as Exception);
                 };
 
                 using (var controller = new TrayAppController())
@@ -47,6 +66,20 @@ namespace LogiLite
                 }
             }
             return 0;
+        }
+
+        private static void LogCrash(string scope, Exception ex)
+        {
+            if (ex == null) return;
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(typeof(Program).Assembly.Location) ?? AppDomain.CurrentDomain.BaseDirectory;
+                string path = System.IO.Path.Combine(dir, "LogiLite.err.log");
+                System.IO.File.AppendAllText(path,
+                    string.Format("[{0:yyyy-MM-dd HH:mm:ss}] [{1}] {2}\r\n\r\n", DateTime.Now, scope, ex),
+                    new System.Text.UTF8Encoding(false));
+            }
+            catch { }
         }
 
         private static void EnableHiDpi()

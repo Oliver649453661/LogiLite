@@ -15,6 +15,8 @@ namespace LogiLite
         private readonly NotifyIcon _trayIcon;
         private readonly ContextMenuStrip _menu;
         private readonly DispatcherTimer _pollTimer;
+        private readonly EventWaitHandle _showEvent;
+        private RegisteredWaitHandle _showWaitHandle;
 
         private MouseSnapshot _lastSnapshot = new MouseSnapshot();
         private Icon _currentIcon;
@@ -47,6 +49,21 @@ namespace LogiLite
             _pollTimer.Start();
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\LogiLite_ShowFlyout_Event");
+            _showWaitHandle = ThreadPool.RegisterWaitForSingleObject(_showEvent, (state, timedOut) =>
+            {
+                if (!timedOut && _flyout != null && _flyout.Dispatcher != null && !_flyout.Dispatcher.HasShutdownStarted)
+                {
+                    _flyout.Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _flyout.UpdateSnapshot(_lastSnapshot);
+                        _flyout.ShowNearTray();
+                        RefreshAsync();
+                    }));
+                }
+            }, null, -1, false);
+
             RefreshAsync();
         }
 
@@ -240,6 +257,8 @@ namespace LogiLite
         public void Dispose()
         {
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            if (_showWaitHandle != null) _showWaitHandle.Unregister(null);
+            if (_showEvent != null) _showEvent.Dispose();
             if (_pollTimer != null) _pollTimer.Stop();
             if (_trayIcon != null)
             {
