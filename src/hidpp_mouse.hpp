@@ -1,0 +1,58 @@
+#pragma once
+
+#include "types.hpp"
+#include "native_hid.hpp"
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace checore {
+
+class HidppClient {
+public:
+    MouseSnapshot ReadSnapshot(bool forceRescan = false);
+    bool SetDpi(int dpi, std::string& error);
+    bool SetReportRateHz(int hz, std::string& error);
+    bool SetOnboardMode(bool onboard, std::string& error);
+    bool SetCurrentOnboardSlot(int slot, std::string& error);
+    bool WriteOnboardSlot1(const int dpiLevels[5], int defaultDpiIndex, int reportRateHz,
+                           bool enableOnboardMode, std::string& error);
+
+    static uint16_t Crc16Ccitt(const uint8_t* data, size_t len);
+
+private:
+    static constexpr uint8_t REPORT_LONG = 0x11;
+    static constexpr uint8_t SW_ID = 0x0B;
+
+    static constexpr uint16_t FEAT_DEVICE_NAME = 0x0005;
+    static constexpr uint16_t FEAT_BATTERY_STATUS = 0x1000;
+    static constexpr uint16_t FEAT_BATTERY_VOLTAGE = 0x1001;
+    static constexpr uint16_t FEAT_UNIFIED_BATTERY = 0x1004;
+    static constexpr uint16_t FEAT_ADJUSTABLE_DPI = 0x2201;
+    static constexpr uint16_t FEAT_REPORT_RATE = 0x8060;
+    static constexpr uint16_t FEAT_ONBOARD_PROFILES = 0x8100;
+
+    std::mutex _sync;
+    std::wstring _cachedPath;
+    uint16_t _cachedPid = 0;
+    uint8_t _cachedDevIdx = 0;
+    std::map<uint16_t, uint8_t> _featureMap;
+    std::string _cachedName;
+    std::string _cachedProtoVer;
+
+    UniqueHandle EnsureConnectedLocked();
+    void InvalidateConnectionLocked();
+    uint8_t GetFeatureLocked(HANDLE h, uint16_t featureId);
+    std::string ReadDeviceNameLocked(HANDLE h, uint8_t devIdx);
+    void ReadBatteryLocked(HANDLE h, MouseSnapshot& snap);
+    void ReadDpiLocked(HANDLE h, MouseSnapshot& snap);
+    void ReadReportRateLocked(HANDLE h, MouseSnapshot& snap);
+    void ReadOnboardInfoLocked(HANDLE h, MouseSnapshot& snap);
+    bool ReadSectorLocked(HANDLE h, uint8_t fOb, uint16_t sectorId, int sectorSize, std::vector<uint8_t>& out);
+    bool TrySetOnboardDpiIndexForValueLocked(HANDLE h, int dpi);
+    bool CommandLocked(HANDLE h, uint8_t devIdx, uint8_t featIdx, uint8_t fnId,
+                       const uint8_t* args, size_t argLen, uint8_t resp[20], DWORD timeoutMs = 750);
+};
+
+} // namespace checore

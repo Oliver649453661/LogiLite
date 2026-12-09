@@ -1,8 +1,12 @@
-# Build outputs & local user config
+# Build outputs, protected runtime deployment & local user state
 dist/
+runtime/
+.build_obj/
 *.bak-*
 *.log
 *.tmp
+*.tmp.*
+probe_result.json
 .vs/
 bin/
 obj/

@@ -1,0 +1,543 @@
+#include "tray_daemon.hpp"
+#include "tray_icon.hpp"
+#include <shellapi.h>
+#include <cstdio>
+#include <functional>
+
+namespace checore {
+
+static constexpr UINT_PTR kTimerMousePoll = 101;
+static constexpr UINT_PTR kTimerMemTrim = 102;
+static constexpr UINT_PTR kTimerPowerResume = 103;
+
+enum MenuCmdId : UINT {
+    CMD_OPEN_PANEL = 1001,
+    CMD_TOGGLE_LIGHTS = 1002,
+    CMD_REFRESH_ALL = 1003,
+    CMD_EXIT = 1004,
+    CMD_DPI_BASE = 2000,   // 2000..2004
+    CMD_RATE_BASE = 2100,  // 2100..2103
+    CMD_FAN_BASE = 2200    // 2200..2204
+};
+
+static const int kMenuRates[4] = { 125, 250, 500, 1000 };
+static const char* kFanIds[5] = { "Bios", "Silent", "Standard", "Turbo", "Full" };
+static const wchar_t* kFanLabels[5] = { L"BIOS 默认", L"静音 (Silent)", L"标准 (Standard)", L"性能 (Turbo)", L"满速 (100%)" };
+
+TrayDaemon::TrayDaemon(bool applySavedOnBoot)
+    : _applySavedOnBoot(applySavedOnBoot) {}
+
+TrayDaemon::~TrayDaemon() {
+    ShutdownGracefully();
+}
+
+LRESULT CALLBACK TrayDaemon::WndProcThunk(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    TrayDaemon* self = reinterpret_cast<TrayDaemon*>(GetWindowLongPtrW(hw, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = reinterpret_cast<TrayDaemon*>(cs->lpCreateParams);
+        if (self) self->_hwnd = hw;
+        SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (self) return self->HandleMessage(hw, msg, wp, lp);
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+DWORD TrayDaemon::SpawnOneShotHelper(const std::wstring& args, bool waitForExit, DWORD waitMs) {
+    std::wstring exe = GetExePath();
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(exe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        DWORD pid = pi.dwProcessId;
+        if (waitForExit) WaitForSingleObject(pi.hProcess, waitMs);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return pid;
+    }
+    return 0;
+}
+
+void TrayDaemon::AddTrayIcon() {
+    if (_trayHicon) { DestroyIcon(_trayHicon); _trayHicon = nullptr; }
+    _trayHicon = CreateBatteryTrayIcon(_lastMouse.connected ? &_lastMouse : nullptr, _config.lowBatteryThreshold);
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = _hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = _trayHicon;
+    wcsncpy(nid.szTip, L"CheCore — 正在检测设备...", _countof(nid.szTip) - 1);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+void TrayDaemon::UpdateTrayIconAndTip(bool checkLowBattery) {
+    HICON next = CreateBatteryTrayIcon(_lastMouse.connected ? &_lastMouse : nullptr, _config.lowBatteryThreshold);
+    HICON old = _trayHicon;
+    _trayHicon = next;
+
+    SharedSnapshotShm snap = {};
+    bool hasShm = _shm.ReadCopy(snap);
+
+    std::wstring line1;
+    if (_lastMouse.connected) {
+        bool chg = (_lastMouse.chargingState == ChargingState::Recharging || _lastMouse.chargingState == ChargingState::SlowCharging);
+        wchar_t b1[96];
+        std::swprintf(b1, 96, L"%s %d%%%s · %dDPI",
+                      Utf8ToWide(_lastMouse.deviceName).c_str(),
+                      _lastMouse.hasBattery ? _lastMouse.batteryPercent : 0,
+                      chg ? L"⚡" : L"",
+                      _lastMouse.hasDpi ? _lastMouse.currentDpi : 0);
+        line1 = b1;
+    } else {
+        line1 = L"鼠标休眠或未连接";
+    }
+
+    std::wstring line2;
+    if (hasShm && snap.fansConnected) {
+        wchar_t b2[64];
+        std::swprintf(b2, 64, L"CPU %d°C · 灯光%s", snap.cpuTempC, _config.lightsEnabled ? L"开" : L"关");
+        line2 = b2;
+    } else {
+        line2 = _config.lightsEnabled ? L"灯光开" : L"灯光关";
+    }
+
+    std::wstring tip = line1 + L"\n" + line2;
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = _hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = _trayHicon;
+    wcsncpy(nid.szTip, tip.c_str(), _countof(nid.szTip) - 1);
+
+    if (checkLowBattery && _lastMouse.connected && _lastMouse.hasBattery) {
+        bool discharging = (_lastMouse.chargingState == ChargingState::Discharging);
+        if (discharging && _lastMouse.batteryPercent <= _config.lowBatteryThreshold) {
+            if (!_lowBatteryNotified) {
+                _lowBatteryNotified = true;
+                nid.uFlags |= NIF_INFO;
+                nid.dwInfoFlags = NIIF_WARNING;
+                wcsncpy(nid.szInfoTitle, L"鼠标低电量提醒", _countof(nid.szInfoTitle) - 1);
+                wchar_t msg[128];
+                std::swprintf(msg, 128, L"%s 剩余电量 %d%%，请及时充电。",
+                              Utf8ToWide(_lastMouse.deviceName).c_str(), _lastMouse.batteryPercent);
+                wcsncpy(nid.szInfo, msg, _countof(nid.szInfo) - 1);
+            }
+        } else if (_lastMouse.batteryPercent > _config.lowBatteryThreshold + 5) {
+            _lowBatteryNotified = false;
+        }
+    }
+
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+
+    if (old) DestroyIcon(old);
+}
+
+void TrayDaemon::ToggleOrOpenPanel(bool forceOpen) {
+    SharedSnapshotShm cur = {};
+    if (_shm.ReadCopy(cur)) {
+        HWND panelHwnd = reinterpret_cast<HWND>((uintptr_t)cur.panelHwnd);
+        if (panelHwnd && IsWindow(panelHwnd)) {
+            if (!forceOpen) {
+                PostMessageW(panelHwnd, WM_APP_CLOSE_PANEL, 0, 0);
+            } else {
+                SetForegroundWindow(panelHwnd);
+            }
+            return;
+        }
+        if (!forceOpen && cur.lastPanelClosedTick > 0 && (GetTickCount64() - cur.lastPanelClosedTick) < 220) {
+            return; // smooth macOS-style click-away toggle
+        }
+    }
+
+    ULONGLONG now = GetTickCount64();
+    if (now - _lastPanelSpawnTick < 260) return;
+    _lastPanelSpawnTick = now;
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    wchar_t args[160];
+    std::swprintf(args, 160, L"--panel --owner-pid %lu --anchor-x %ld --anchor-y %ld",
+                  (unsigned long)GetCurrentProcessId(), (long)pt.x, (long)pt.y);
+    DWORD childPid = SpawnOneShotHelper(args, false);
+    if (childPid != 0) AllowSetForegroundWindow(childPid);
+}
+
+void TrayDaemon::ShowContextMenu() {
+    _config = AppConfig::Load();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    std::wstring hdr;
+    if (_lastMouse.connected) {
+        wchar_t b[96];
+        std::swprintf(b, 96, L"%s · %d%% · %d DPI",
+                      Utf8ToWide(_lastMouse.deviceName).c_str(),
+                      _lastMouse.hasBattery ? _lastMouse.batteryPercent : 0,
+                      _lastMouse.hasDpi ? _lastMouse.currentDpi : 0);
+        hdr = b;
+    } else {
+        hdr = _config.lightsEnabled ? L"鼠标休眠 · 灯光开" : L"鼠标休眠 · 灯光关";
+    }
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_PANEL, L"打开控制面板");
+
+    HMENU dpiMenu = CreatePopupMenu();
+    for (int i = 0; i < 5; i++) {
+        wchar_t lbl[32];
+        std::swprintf(lbl, 32, L"%d DPI", _config.dpiPresets[i]);
+        UINT fl = MF_STRING;
+        if (_lastMouse.connected && _lastMouse.hasDpi && _lastMouse.currentDpi == _config.dpiPresets[i])
+            fl |= MF_CHECKED;
+        AppendMenuW(dpiMenu, fl, CMD_DPI_BASE + i, lbl);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)dpiMenu, L"鼠标 DPI");
+
+    HMENU rrMenu = CreatePopupMenu();
+    for (int i = 0; i < 4; i++) {
+        wchar_t lbl[32];
+        std::swprintf(lbl, 32, L"%d Hz", kMenuRates[i]);
+        UINT fl = MF_STRING;
+        if (_lastMouse.connected && _lastMouse.hasReportRate && _lastMouse.currentReportRateHz == kMenuRates[i])
+            fl |= MF_CHECKED;
+        AppendMenuW(rrMenu, fl, CMD_RATE_BASE + i, lbl);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)rrMenu, L"回报率");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_LIGHTS, _config.lightsEnabled ? L"一键全关灯" : L"恢复全部灯光");
+
+    if (_isAdmin) {
+        HMENU fanMenu = CreatePopupMenu();
+        for (int i = 0; i < 5; i++) {
+            UINT fl = MF_STRING;
+            if (ToLowerAscii(_config.fanProfile) == ToLowerAscii(kFanIds[i])) fl |= MF_CHECKED;
+            AppendMenuW(fanMenu, fl, CMD_FAN_BASE + i, kFanLabels[i]);
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)fanMenu, L"主板风扇档位");
+    }
+
+    AppendMenuW(menu, MF_STRING, CMD_REFRESH_ALL, L"重探全部硬件");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出控制中心");
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    SetForegroundWindow(_hwnd);
+    UINT cmd = TrackPopupMenuEx(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                                pt.x, pt.y, _hwnd, nullptr);
+    PostMessageW(_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if (cmd == CMD_OPEN_PANEL) {
+        ToggleOrOpenPanel(true);
+    } else if (cmd == CMD_TOGGLE_LIGHTS) {
+        bool nextOn = !_config.lightsEnabled;
+        _config.lightsEnabled = nextOn;
+        std::string ignored;
+        _config.Save(ignored);
+        SpawnOneShotHelper(nextOn ? L"--lights-on" : L"--lights-off", false);
+        UpdateTrayIconAndTip(false);
+    } else if (cmd == CMD_REFRESH_ALL) {
+        EnqueueMouseRefresh(true);
+    } else if (cmd == CMD_EXIT) {
+        PostMessageW(_hwnd, WM_APP_EXIT_DAEMON, 0, 0);
+    } else if (cmd >= CMD_DPI_BASE && cmd < CMD_DPI_BASE + 5) {
+        int dpi = _config.dpiPresets[cmd - CMD_DPI_BASE];
+        {
+            std::lock_guard<std::mutex> lk(_mouseQMutex);
+            _mouseQ.push([this, dpi]() {
+                std::string err;
+                _mouse.SetDpi(dpi, err);
+                _mouseRefreshPending = true;
+            });
+        }
+        SetEvent(_mouseQSignal.Get());
+    } else if (cmd >= CMD_RATE_BASE && cmd < CMD_RATE_BASE + 4) {
+        int hz = kMenuRates[cmd - CMD_RATE_BASE];
+        _config.preferredReportRateHz = hz;
+        std::string ignored;
+        _config.Save(ignored);
+        {
+            std::lock_guard<std::mutex> lk(_mouseQMutex);
+            _mouseQ.push([this, hz]() {
+                std::string err;
+                _mouse.SetReportRateHz(hz, err);
+                _mouseRefreshPending = true;
+            });
+        }
+        SetEvent(_mouseQSignal.Get());
+    } else if (cmd >= CMD_FAN_BASE && cmd < CMD_FAN_BASE + 5) {
+        std::string prof = kFanIds[cmd - CMD_FAN_BASE];
+        SpawnOneShotHelper(L"--fan-profile " + Utf8ToWide(prof), false);
+    }
+}
+
+void TrayDaemon::EnqueueMouseRefresh(bool forceRescan) {
+    if (forceRescan) _mouseForceRescan = true;
+    _mouseRefreshPending = true;
+    if (_mouseQSignal.Valid()) SetEvent(_mouseQSignal.Get());
+}
+
+void TrayDaemon::MouseWorkerLoop() {
+    HANDLE waits[2] = { _stopEvent.Get(), _mouseQSignal.Get() };
+    while (true) {
+        std::function<void()> task;
+        bool doRefresh = false;
+        bool force = false;
+        {
+            std::lock_guard<std::mutex> lk(_mouseQMutex);
+            if (!_mouseQ.empty()) {
+                task = std::move(_mouseQ.front());
+                _mouseQ.pop();
+            } else if (_mouseRefreshPending.exchange(false)) {
+                doRefresh = true;
+                force = _mouseForceRescan.exchange(false);
+            }
+        }
+
+        if (!task && !doRefresh) {
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0) break;
+            continue;
+        }
+        if (WaitForSingleObject(_stopEvent.Get(), 0) == WAIT_OBJECT_0) break;
+
+        if (task) {
+            task();
+        }
+        if (doRefresh) {
+            MouseSnapshot snap = _mouse.ReadSnapshot(force);
+            _shm.WriteMouse(snap);
+            {
+                std::lock_guard<std::mutex> lk(_latestMouseLock);
+                _pendingMouseSnap = snap;
+            }
+            if (_hwnd) PostMessageW(_hwnd, WM_APP_MOUSE_POLL_DONE, 0, 0);
+        }
+    }
+}
+
+DWORD WINAPI TrayDaemon::MouseWorkerThunk(LPVOID param) {
+    if (auto* self = reinterpret_cast<TrayDaemon*>(param))
+        self->MouseWorkerLoop();
+    return 0;
+}
+
+void TrayDaemon::OnPowerResume() {
+    if (_hwnd) SetTimer(_hwnd, kTimerPowerResume, 2200, nullptr);
+}
+
+LRESULT TrayDaemon::HandleMessage(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == _msgTaskbarCreated && _msgTaskbarCreated != 0) {
+        AddTrayIcon();
+        UpdateTrayIconAndTip(false);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_APP_TRAY:
+            if (lp == WM_LBUTTONUP) {
+                ToggleOrOpenPanel(false);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                ShowContextMenu();
+            }
+            return 0;
+
+        case WM_APP_MOUSE_POLL_DONE: {
+            {
+                std::lock_guard<std::mutex> lk(_latestMouseLock);
+                _lastMouse = _pendingMouseSnap;
+            }
+            UpdateTrayIconAndTip(true);
+            TrimProcessMemory();
+            return 0;
+        }
+
+        case WM_APP_SYNC_FROM_PANEL: {
+            _config = AppConfig::Load();
+            SystemSnapshot tmp;
+            _shm.ReadIntoSnapshot(tmp);
+            _lastMouse = tmp.mouse;
+            UpdateTrayIconAndTip(true);
+            TrimProcessMemory();
+            return 0;
+        }
+
+        case WM_APP_RESTART_ELEVATED: {
+            std::wstring exe = GetExePath();
+            wchar_t args[96];
+            std::swprintf(args, 96, L"--elevated --wait-pid %lu", (unsigned long)GetCurrentProcessId());
+            if ((INT_PTR)ShellExecuteW(nullptr, L"runas", exe.c_str(), args, nullptr, SW_SHOWNORMAL) > 32) {
+                PostMessageW(_hwnd, WM_APP_EXIT_DAEMON, 0, 0);
+            }
+            return 0;
+        }
+
+        case WM_APP_EXIT_DAEMON:
+            ShutdownGracefully();
+            PostQuitMessage(0);
+            return 0;
+
+        case WM_TIMER:
+            if (wp == kTimerMousePoll) {
+                EnqueueMouseRefresh(false);
+            } else if (wp == kTimerMemTrim) {
+                TrimProcessMemory();
+            } else if (wp == kTimerPowerResume) {
+                KillTimer(_hwnd, kTimerPowerResume);
+                EnqueueMouseRefresh(true);
+                SpawnOneShotHelper(L"--apply-saved", false);
+            }
+            return 0;
+
+        case WM_SETTINGCHANGE:
+            UpdateTrayIconAndTip(false);
+            TrimProcessMemory();
+            return 0;
+
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
+                OnPowerResume();
+            return TRUE;
+
+        case WM_QUERYENDSESSION:
+            return TRUE;
+
+        case WM_ENDSESSION:
+            if (wp) ShutdownGracefully();
+            return 0;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+void TrayDaemon::ShutdownGracefully() {
+    if (!_stopEvent.Valid()) return;
+    if (WaitForSingleObject(_stopEvent.Get(), 0) == WAIT_OBJECT_0) return;
+    SetEvent(_stopEvent.Get());
+
+    if (_hwnd) {
+        KillTimer(_hwnd, kTimerMousePoll);
+        KillTimer(_hwnd, kTimerMemTrim);
+        KillTimer(_hwnd, kTimerPowerResume);
+    }
+
+    // Close ephemeral panel if open
+    SharedSnapshotShm cur = {};
+    if (_shm.ReadCopy(cur)) {
+        HWND panelHwnd = reinterpret_cast<HWND>((uintptr_t)cur.panelHwnd);
+        if (panelHwnd && IsWindow(panelHwnd)) {
+            SendMessageTimeoutW(panelHwnd, WM_APP_CLOSE_PANEL, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr);
+        }
+        // Restore safe autonomous fan curves on exit if any manual channel override was applied
+        if (cur.fanManualOverrideActive && _isAdmin) {
+            SpawnOneShotHelper(L"--restore-safe", true, 3000);
+        }
+    }
+
+    if (_mouseWorkerThread.Valid()) {
+        WaitForSingleObject(_mouseWorkerThread.Get(), 3000);
+        _mouseWorkerThread.Reset();
+    }
+
+    if (_hwnd) {
+        NOTIFYICONDATAW nid = {};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = _hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(_hwnd);
+        _hwnd = nullptr;
+    }
+    if (_trayHicon) { DestroyIcon(_trayHicon); _trayHicon = nullptr; }
+    _shm.Close();
+}
+
+int TrayDaemon::Run() {
+    _config = AppConfig::Load();
+    _isAdmin = IsAdministrator();
+    _shm.OpenOrCreate(true);
+
+    _msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProcThunk;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"CheCore_Daemon_Wnd";
+    RegisterClassExW(&wc);
+
+    // Top-level invisible window (NOT HWND_MESSAGE, so WM_SETTINGCHANGE / WM_POWERBROADCAST / TaskbarCreated arrive!)
+    _hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"CheCore", WS_POPUP,
+                            0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
+    if (!_hwnd) return 1;
+
+    if (auto* raw = _shm.Raw()) {
+        raw->daemonPid = GetCurrentProcessId();
+        raw->daemonHwnd = (uint64_t)(uintptr_t)_hwnd;
+        raw->isAdmin = _isAdmin ? 1 : 0;
+    }
+
+    _stopEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    _mouseQSignal.Reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    _showEvent.Reset(CreateEventW(nullptr, FALSE, FALSE, kShowFlyoutEvent));
+
+    AddTrayIcon();
+
+    _mouseWorkerThread.Reset(CreateThread(
+        nullptr, 64 * 1024, &TrayDaemon::MouseWorkerThunk, this,
+        STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+
+    // Initial lightweight mouse probe + optional boot profile apply via ephemeral helper
+    EnqueueMouseRefresh(true);
+    if (_applySavedOnBoot && _config.applyOnStartup) {
+        SpawnOneShotHelper(L"--apply-saved", false);
+    }
+
+    SetTimer(_hwnd, kTimerMousePoll, (UINT)(_config.mousePollIntervalSeconds * 1000), nullptr);
+    SetTimer(_hwnd, kTimerMemTrim, 5000, nullptr);
+    TrimProcessMemory();
+
+    // Zero-extra-thread message loop: multiplexes Win32 messages & cross-instance _showEvent directly
+    HANDLE showH = _showEvent.Get();
+    bool running = true;
+    while (running) {
+        DWORD waitCount = showH ? 1 : 0;
+        DWORD w = MsgWaitForMultipleObjects(waitCount, waitCount ? &showH : nullptr, FALSE, INFINITE, QS_ALLINPUT);
+        if (waitCount && w == WAIT_OBJECT_0) {
+            ToggleOrOpenPanel(true);
+        }
+        MSG msg = {};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    ShutdownGracefully();
+    return 0;
+}
+
+} // namespace checore
