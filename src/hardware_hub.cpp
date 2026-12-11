@@ -18,7 +18,7 @@ SystemSnapshot HardwareHub::ReadMotherboardSnapshot(bool forceRescan) {
     }
     snap.motherboardRgb = _cachedMb;
 
-    snap.fans = _fans.ReadSnapshot();
+    snap.fans = _fans.ReadSnapshot(forceRescan);
 
     if (!_hasCachedRam || !_cachedRam.available || forceRescan) {
         _cachedRam = _ramRgb.Probe(forceRescan);
@@ -29,8 +29,28 @@ SystemSnapshot HardwareHub::ReadMotherboardSnapshot(bool forceRescan) {
 }
 
 SystemSnapshot HardwareHub::ReadFullSnapshot(bool forceRescan) {
+    // USB HID mouse (VID_046D) and motherboard buses (IT5701 + GSA1 ACPI) are independent — probe in parallel!
+    struct MouseTask {
+        HardwareHub* hub;
+        bool force;
+        MouseSnapshot out;
+    } task{ this, forceRescan, {} };
+
+    auto mouseProc = [](LPVOID p) -> DWORD WINAPI {
+        auto* t = static_cast<MouseTask*>(p);
+        t->out = t->hub->ReadMouseSnapshot(t->force);
+        return 0;
+    };
+
+    HANDLE hThread = CreateThread(nullptr, 64 * 1024, mouseProc, &task, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     SystemSnapshot snap = ReadMotherboardSnapshot(forceRescan);
-    snap.mouse = ReadMouseSnapshot(forceRescan);
+    if (hThread) {
+        WaitForSingleObject(hThread, 10000);
+        CloseHandle(hThread);
+        snap.mouse = std::move(task.out);
+    } else {
+        snap.mouse = ReadMouseSnapshot(forceRescan);
+    }
     return snap;
 }
 
@@ -67,21 +87,54 @@ LightingApplyResult HardwareHub::ApplyLighting(const LightingRequest& req) {
     RgbEffectMode mbMode = on ? It5702RgbController::ParseModeName(req.mbMode) : RgbEffectMode::Off;
     int mbBri = on ? req.mbBrightness : 0;
 
-    res.mbOk = _mbRgb.SetAllZones(mbMode, mbR, mbG, mbB, mbBri, req.mbSpeed, req.saveMotherboardFlash,
-                                  res.mbFlashSaved, res.mbError);
+    if (!IsAdministrator()) {
+        res.mbOk = _mbRgb.SetAllZones(mbMode, mbR, mbG, mbB, mbBri, req.mbSpeed, req.saveMotherboardFlash,
+                                      res.mbFlashSaved, res.mbError);
+        return res;
+    }
 
-    if (IsAdministrator()) {
-        res.ramAttempted = true;
-        bool ramOn = on && req.ramEnabled;
-        std::string ramMode = ramOn
-            ? (req.syncRamWithMotherboard ? It5702RgbController::MapMbModeToRamMode(req.mbMode) : req.ramMode)
-            : "Off";
-        uint8_t rR = 255, rG = 255, rB = 255;
-        AppConfig::ParseHexRgb(req.syncRamWithMotherboard ? req.mbColorHex : req.ramColorHex, rR, rG, rB);
-        int ramBri = ramOn ? (req.syncRamWithMotherboard ? req.mbBrightness : req.ramBrightness) : 0;
-        int ramSpd = req.syncRamWithMotherboard ? std::max(1, std::min(5, req.mbSpeed)) : req.ramSpeed;
+    // Parallelize independent buses: IT5701 USB HID (zero COM) runs concurrently on a 64KB helper thread
+    // while the calling thread keeps WMI COM affinity for ENE DDR5 SMBus writes!
+    struct MbLightTask {
+        It5702RgbController* ctrl;
+        RgbEffectMode mode;
+        uint8_t r, g, b;
+        int bri, spd;
+        bool saveFlash;
+        bool ok = false;
+        bool flashSaved = false;
+        std::string err;
+    } mbTask{ &_mbRgb, mbMode, mbR, mbG, mbB, mbBri, req.mbSpeed, req.saveMotherboardFlash, false, false, {} };
 
-        res.ramOk = _ramRgb.ApplyAllDimms(ramMode, rR, rG, rB, ramBri, ramSpd, res.ramError);
+    auto mbProc = [](LPVOID p) -> DWORD WINAPI {
+        auto* t = static_cast<MbLightTask*>(p);
+        t->ok = t->ctrl->SetAllZones(t->mode, t->r, t->g, t->b, t->bri, t->spd, t->saveFlash, t->flashSaved, t->err);
+        return 0;
+    };
+
+    HANDLE hMbThread = CreateThread(nullptr, 64 * 1024, mbProc, &mbTask, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+
+    res.ramAttempted = true;
+    bool ramOn = on && req.ramEnabled;
+    std::string ramMode = ramOn
+        ? (req.syncRamWithMotherboard ? It5702RgbController::MapMbModeToRamMode(req.mbMode) : req.ramMode)
+        : "Off";
+    uint8_t rR = 255, rG = 255, rB = 255;
+    AppConfig::ParseHexRgb(req.syncRamWithMotherboard ? req.mbColorHex : req.ramColorHex, rR, rG, rB);
+    int ramBri = ramOn ? (req.syncRamWithMotherboard ? req.mbBrightness : req.ramBrightness) : 0;
+    int ramSpd = req.syncRamWithMotherboard ? std::max(1, std::min(5, req.mbSpeed)) : req.ramSpeed;
+
+    res.ramOk = _ramRgb.ApplyAllDimms(ramMode, rR, rG, rB, ramBri, ramSpd, res.ramError);
+
+    if (hMbThread) {
+        WaitForSingleObject(hMbThread, 10000);
+        CloseHandle(hMbThread);
+        res.mbOk = mbTask.ok;
+        res.mbFlashSaved = mbTask.flashSaved;
+        res.mbError = std::move(mbTask.err);
+    } else {
+        res.mbOk = _mbRgb.SetAllZones(mbMode, mbR, mbG, mbB, mbBri, req.mbSpeed, req.saveMotherboardFlash,
+                                      res.mbFlashSaved, res.mbError);
     }
     return res;
 }

@@ -288,7 +288,7 @@ struct SharedSnapshotShm {
     uint8_t ramAvailable;
     uint8_t ramDimmCount;
     uint8_t fanManualOverrideActive; // signals daemon to run --restore-safe on exit/shutdown
-    uint8_t reserved0;
+    uint8_t autoStartState;          // 0=unknown, 1=disabled, 2=enabled (eliminates schtasks spawn on panel open)
     int32_t cpuTempC;
     int32_t sysTempC;
     int32_t vrmTempC;

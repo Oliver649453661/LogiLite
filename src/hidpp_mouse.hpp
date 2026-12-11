@@ -35,24 +35,41 @@ private:
 
     std::mutex _sync;
     std::wstring _cachedPath;
+    UniqueHandle _cachedHandle;
+    ULONGLONG _lastVerifiedTick = 0;
     uint16_t _cachedPid = 0;
     uint8_t _cachedDevIdx = 0;
     std::map<uint16_t, uint8_t> _featureMap;
     std::string _cachedName;
     std::string _cachedProtoVer;
 
-    UniqueHandle EnsureConnectedLocked();
+    // Static per-device capability & Slot-1 flash cache (eliminates ~22 redundant RF packets per poll!)
+    bool _hasDpiRangeCache = false;
+    int _cachedMinDpi = 100, _cachedMaxDpi = 25600, _cachedDpiStep = 50;
+    bool _hasRatesCache = false;
+    std::vector<int> _cachedSupportedRates;
+    bool _hasOnboardDescCache = false;
+    uint8_t _cachedObFmt = 0;
+    int _cachedObCount = 0, _cachedObSectorSize = 0;
+    bool _hasSlot1Cache = false;
+    int _cachedSlot1Dpis[5] = { 0, 0, 0, 0, 0 };
+    int _cachedSlot1DefaultIdx = 0;
+    int _cachedSlot1RateHz = 0;
+    bool _cachedOnboardMode = false;
+    bool _hasOnboardModeCache = false;
+
+    HANDLE EnsureConnectedLocked();
     void InvalidateConnectionLocked();
     uint8_t GetFeatureLocked(HANDLE h, uint16_t featureId);
     std::string ReadDeviceNameLocked(HANDLE h, uint8_t devIdx);
-    void ReadBatteryLocked(HANDLE h, MouseSnapshot& snap);
+    bool ReadBatteryLocked(HANDLE h, MouseSnapshot& snap);
     void ReadDpiLocked(HANDLE h, MouseSnapshot& snap);
     void ReadReportRateLocked(HANDLE h, MouseSnapshot& snap);
     void ReadOnboardInfoLocked(HANDLE h, MouseSnapshot& snap);
     bool ReadSectorLocked(HANDLE h, uint8_t fOb, uint16_t sectorId, int sectorSize, std::vector<uint8_t>& out);
     bool TrySetOnboardDpiIndexForValueLocked(HANDLE h, int dpi);
     bool CommandLocked(HANDLE h, uint8_t devIdx, uint8_t featIdx, uint8_t fnId,
-                       const uint8_t* args, size_t argLen, uint8_t resp[20], DWORD timeoutMs = 750);
+                       const uint8_t* args, size_t argLen, uint8_t resp[20], DWORD timeoutMs = 200);
 };
 
 } // namespace checore

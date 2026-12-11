@@ -27,11 +27,16 @@ public:
 private:
     std::mutex _ioLock;
     std::wstring _cachedPath;
+    UniqueHandle _cachedHandle;
     uint16_t _cachedPid = 0;
     bool _identityVerified = false;
+    bool _hasLastApplied = false;
+    uint8_t _lastHwMode = 0, _lastBri = 0;
+    uint32_t _lastColor = 0;
+    uint16_t _lastT0 = 0, _lastT1 = 0, _lastT2 = 0;
 
     void InvalidateCacheLocked();
-    bool EnsureDevicePathLocked(std::string& err);
+    HANDLE EnsureHandleLocked(std::string& err);
     bool QueryFirmwareLocked(HANDLE h, uint8_t resp[64], std::string& err);
     static bool SetFeatureRetry(HANDLE h, const uint8_t pkt[64]);
 };

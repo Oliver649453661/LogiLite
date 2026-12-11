@@ -5,6 +5,7 @@
 #include "util.hpp"
 #include <windows.h>
 #include <shellapi.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -40,7 +41,7 @@ std::wstring FindFlagValue(const std::vector<std::wstring>& args, const wchar_t*
     for (size_t i = 0; i + 1 < args.size(); i++) {
         if (_wcsicmp(args[i].c_str(), flag) == 0) return args[i + 1];
     }
-    return L"";
+    return {};
 }
 
 bool HasFlag(const std::vector<std::wstring>& args, const wchar_t* flag) {
@@ -84,6 +85,103 @@ int RunCli(const std::vector<std::wstring>& args) {
         return ok ? 0 : 1;
     }
 
+    if (cmd == "--bench-ui") {
+        PrintStdoutUtf8(D2dPanelApp::RunUiBenchmark(144.0));
+        return 0;
+    }
+
+    if (cmd == "--bench-backend") {
+        LARGE_INTEGER freq = {};
+        QueryPerformanceFrequency(&freq);
+        auto nowUs = [&]() {
+            LARGE_INTEGER t = {};
+            QueryPerformanceCounter(&t);
+            return (double)t.QuadPart * 1e6 / (double)freq.QuadPart;
+        };
+
+        // 1. Kernel BootSessionId (1000x)
+        AcpiWmiBridge wmi;
+        std::string bootId;
+        double t0 = nowUs();
+        for (int i = 0; i < 1000; ++i) wmi.ReadLastBootUpTime(bootId);
+        double bootIdUs = (nowUs() - t0) / 1000.0;
+
+        // 2. Cached IsAdministrator + GetExePath (100,000x)
+        volatile size_t sink = 0;
+        t0 = nowUs();
+        for (int i = 0; i < 100000; ++i) {
+            sink += (IsAdministrator() ? 1 : 0) + GetExeDir().size();
+        }
+        double cachedSysUs = (nowUs() - t0) / 100000.0;
+
+        // 3. HardwareHub live read-only probes (Cold vs Warm)
+        HardwareHub hub;
+        t0 = nowUs();
+        MouseSnapshot mCold = hub.ReadMouseSnapshot(true);
+        double mouseColdMs = (nowUs() - t0) / 1000.0;
+
+        t0 = nowUs();
+        MouseSnapshot mWarm;
+        for (int i = 0; i < 5; ++i) mWarm = hub.ReadMouseSnapshot(false);
+        double mouseWarmMs = (nowUs() - t0) / 5000.0;
+
+        t0 = nowUs();
+        SystemSnapshot mbCold = hub.ReadMotherboardSnapshot(true);
+        double mbColdMs = (nowUs() - t0) / 1000.0;
+
+        t0 = nowUs();
+        SystemSnapshot mbWarm;
+        for (int i = 0; i < 5; ++i) mbWarm = hub.ReadMotherboardSnapshot(false);
+        double mbWarmMs = (nowUs() - t0) / 5000.0;
+
+        t0 = nowUs();
+        SystemSnapshot fullWarm = hub.ReadFullSnapshot(false);
+        double fullWarmMs = (nowUs() - t0) / 1000.0;
+
+        char buf[2048];
+        std::snprintf(buf, sizeof(buf),
+            "BootSessionId(1k):    %.2f us/call (%s)\r\n"
+            "SysHelpers(100k):     %.4f us/call (admin=%d, sink=%zu)\r\n"
+            "MouseColdProbe:       %.2f ms (conn=%d, %s, bat=%d%%, dpi=%d, rate=%dHz, slot1=%d)\r\n"
+            "MouseWarmPoll(5x):    %.2f ms/poll (bat=%d%%, dpi=%d, rate=%dHz)\r\n"
+            "MbColdProbe:          %.2f ms (rgb=%d %s, fans=%d, ram=%d)\r\n"
+            "MbWarmPoll(5x):       %.2f ms/poll (cpu=%dC, sys=%dC, vrm=%dC, pch=%dC)\r\n"
+            "FullWarmParallel:     %.2f ms (mouse=%d, rgb=%d)\r\n",
+            bootIdUs, bootId.c_str(),
+            cachedSysUs, IsAdministrator() ? 1 : 0, (size_t)sink,
+            mouseColdMs, mCold.connected ? 1 : 0, mCold.deviceName.c_str(),
+            mCold.batteryPercent, mCold.currentDpi, mCold.currentReportRateHz, mCold.hasSlot1Data ? 1 : 0,
+            mouseWarmMs, mWarm.batteryPercent, mWarm.currentDpi, mWarm.currentReportRateHz,
+            mbColdMs, mbCold.motherboardRgb.connected ? 1 : 0, mbCold.motherboardRgb.firmwareVersion.c_str(),
+            mbCold.fans.connected ? 1 : 0, mbCold.ramRgb.available ? 1 : 0,
+            mbWarmMs, mbWarm.fans.cpuTempC, mbWarm.fans.systemTempC, mbWarm.fans.vrmTempC, mbWarm.fans.pchTempC,
+            fullWarmMs, fullWarm.mouse.connected ? 1 : 0, fullWarm.motherboardRgb.connected ? 1 : 0);
+
+        std::string report(buf);
+        // 4. Print verified Ryzen 7 7700 + B650M fan preset duty curves
+        const char* profs[3] = { "silent", "standard", "turbo" };
+        for (const char* pr : profs) {
+            auto pc = SuperIoFanController::GetRecommendedPreset(pr, 0);
+            auto ps = SuperIoFanController::GetRecommendedPreset(pr, 1);
+            auto duty = [](const SuperIoFanController::ProfilePreset& p, int t) {
+                if (t <= p.startTempC) return p.startPercent;
+                if (t >= p.fullTempC) return 100;
+                return p.startPercent + (int)std::lround((100.0 - p.startPercent) * (t - p.startTempC) / (p.fullTempC - p.startTempC));
+            };
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                "Preset %-8s CPU(%d->%dC@%d%% d=%dC Bank2Smooth): 45C=%d%% 52C=%d%% 60C=%d%% 68C=%d%% 78C=%d%% | "
+                "SYS(%d->%dC@%d%% d=%dC): 31C=%d%% 38C=%d%% 46C=%d%% 54C=%d%%\r\n",
+                pr, pc.startTempC, pc.fullTempC, pc.startPercent, pc.deltaC,
+                duty(pc, 45), duty(pc, 52), duty(pc, 60), duty(pc, 68), duty(pc, 78),
+                ps.startTempC, ps.fullTempC, ps.startPercent, ps.deltaC,
+                duty(ps, 31), duty(ps, 38), duty(ps, 46), duty(ps, 54));
+            report += line;
+        }
+        PrintStdoutUtf8(report);
+        return 0;
+    }
+
     if (cmd == "--apply-saved") {
         AppConfig cfg = AppConfig::Load();
         HardwareHub hub;
@@ -97,6 +195,25 @@ int RunCli(const std::vector<std::wstring>& args) {
         }
         mb = hub.ReadMotherboardSnapshot(false);
         shm.WriteMotherboard(mb, false);
+        SharedSnapshotShm cur = {};
+        if (shm.ReadCopy(cur)) {
+            HWND dh = reinterpret_cast<HWND>((uintptr_t)cur.daemonHwnd);
+            if (dh && IsWindow(dh)) PostMessageW(dh, WM_APP_SYNC_FROM_PANEL, 0, 0);
+        }
+        return 0;
+    }
+
+    if (cmd == "--refresh-mb") {
+        HardwareHub hub;
+        SnapshotShmClient shm;
+        shm.OpenOrCreate(false);
+        SystemSnapshot mb = hub.ReadMotherboardSnapshot(true);
+        shm.WriteMotherboard(mb, false);
+        SharedSnapshotShm cur = {};
+        if (shm.ReadCopy(cur)) {
+            HWND dh = reinterpret_cast<HWND>((uintptr_t)cur.daemonHwnd);
+            if (dh && IsWindow(dh)) PostMessageW(dh, WM_APP_SYNC_FROM_PANEL, 0, 0);
+        }
         return 0;
     }
 
@@ -172,6 +289,14 @@ int RunCli(const std::vector<std::wstring>& args) {
         std::string ignored;
         cfg.Save(ignored);
         LightingApplyResult res = hub.ApplyLighting(LightingRequest::FromConfig(cfg, false));
+        SnapshotShmClient shm;
+        if (shm.OpenOrCreate(false)) {
+            SharedSnapshotShm cur = {};
+            if (shm.ReadCopy(cur)) {
+                HWND dh = reinterpret_cast<HWND>((uintptr_t)cur.daemonHwnd);
+                if (dh && IsWindow(dh)) PostMessageW(dh, WM_APP_SYNC_FROM_PANEL, 0, 0);
+            }
+        }
         std::string lbl = cfg.lightsEnabled ? "Lights on" : "Lights off";
         PrintStdoutUtf8((res.AllSucceeded() ? "OK: " : "ERR: ") + res.BuildStatusSummary(lbl) + "\r\n");
         return res.AllSucceeded() ? 0 : 1;
@@ -207,6 +332,16 @@ int RunCli(const std::vector<std::wstring>& args) {
             cfg.fanProfile = canonical;
             std::string ignored;
             cfg.Save(ignored);
+            SnapshotShmClient shm;
+            if (shm.OpenOrCreate(false)) {
+                SystemSnapshot mb = hub.ReadMotherboardSnapshot(false);
+                shm.WriteMotherboard(mb, false);
+                SharedSnapshotShm cur = {};
+                if (shm.ReadCopy(cur)) {
+                    HWND dh = reinterpret_cast<HWND>((uintptr_t)cur.daemonHwnd);
+                    if (dh && IsWindow(dh)) PostMessageW(dh, WM_APP_SYNC_FROM_PANEL, 0, 0);
+                }
+            }
             PrintStdoutUtf8("OK: Fan profile " + canonical + "\r\n");
             return 0;
         }
@@ -224,6 +359,7 @@ int RunCli(const std::vector<std::wstring>& args) {
         "  --fan-profile <Bios|Silent|Standard|Turbo|Full>\r\n"
         "  --diag-ram [#RRGGBB] [--out file.json]      Diagnose ENE 6K5830 DDR5 RAM RGB\r\n"
         "  --render-preview <png> <light|dark> [--expanded]\r\n"
+        "  --bench-ui | --bench-backend                Run UI / hardware latency & memory benchmarks\r\n"
     );
     return 0;
 }

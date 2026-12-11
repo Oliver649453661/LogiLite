@@ -36,6 +36,8 @@ private:
     bool _scanned = false;
     std::vector<RamDimmDevice> _cachedDimms;
     std::string _lastDebug;
+    bool _hasLastApplied = false;
+    uint8_t _lastEffect = 0xFF, _lastSpeed = 0xFF, _lastR = 0, _lastG = 0, _lastB = 0;
 
     std::vector<RamDimmDevice> ScanEneDimmsLocked();
     bool TryIdentifyVerifiedV2(uint8_t bus, uint8_t addr7, std::string& chipName, int& ledCount, uint8_t& usedReadCmd, std::string& dbg);

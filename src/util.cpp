@@ -1,5 +1,6 @@
 #include "util.hpp"
 #include <aclapi.h>
+#include <malloc.h>
 #include <psapi.h>
 #include <sddl.h>
 #include <algorithm>
@@ -12,9 +13,9 @@ namespace checore {
 // ---- String conversions ----
 
 std::wstring Utf8ToWide(const std::string& s) {
-    if (s.empty()) return L"";
+    if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return L"";
+    if (n <= 0) return {};
     std::wstring w(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
     return w;
@@ -46,15 +47,21 @@ std::string TrimAscii(const std::string& s) {
 }
 
 std::wstring GetExePath() {
-    wchar_t buf[MAX_PATH * 2] = {};
-    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
-    return std::wstring(buf, n);
+    static const std::wstring cached = []() {
+        wchar_t buf[MAX_PATH * 2] = {};
+        DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
+        return std::wstring(buf, n);
+    }();
+    return cached;
 }
 
 std::wstring GetExeDir() {
-    std::wstring p = GetExePath();
-    size_t pos = p.find_last_of(L"\\/");
-    return pos == std::wstring::npos ? L"." : p.substr(0, pos);
+    static const std::wstring cached = []() {
+        std::wstring p = GetExePath();
+        size_t pos = p.find_last_of(L"\\/");
+        return pos == std::wstring::npos ? L"." : p.substr(0, pos);
+    }();
+    return cached;
 }
 
 std::wstring GetConfigPath() { return GetExeDir() + L"\\config.json"; }
@@ -384,16 +391,17 @@ static int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi :
 
 AppConfig::AppConfig() {
     const char* names[6] = { "CPU", "System 1", "System 2", "System 3", "CPU OPT", "Pump" };
-    const int manP[6] = { 50, 40, 40, 40, 60, 60 };
-    const int fullT[6] = { 72, 62, 62, 62, 72, 65 };
-    const int startP[6] = { 30, 25, 25, 25, 35, 40 };
+    const int manP[6]   = { 50, 40, 40, 40, 60, 65 };
+    const int startT[6] = { 50, 34, 34, 34, 50, 40 };
+    const int fullT[6]  = { 80, 55, 55, 55, 80, 74 };
+    const int startP[6] = { 32, 32, 32, 32, 30, 65 };
     for (int i = 0; i < 6; i++) {
         customChannels[i].index = i;
         customChannels[i].name = names[i];
         customChannels[i].overrideEnabled = false;
         customChannels[i].customManual = false;
         customChannels[i].manualPercent = manP[i];
-        customChannels[i].startTempC = 25;
+        customChannels[i].startTempC = startT[i];
         customChannels[i].fullTempC = fullT[i];
         customChannels[i].startPercent = startP[i];
     }
@@ -617,15 +625,18 @@ bool AppConfig::Save(std::string& err) {
 // ---- System / Security / Theme / Memory ----
 
 bool IsAdministrator() {
-    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
-    PSID adminGroup = nullptr;
-    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
-                                  0, 0, 0, 0, 0, 0, &adminGroup))
-        return false;
-    BOOL isMember = FALSE;
-    CheckTokenMembership(nullptr, adminGroup, &isMember);
-    FreeSid(adminGroup);
-    return isMember != FALSE;
+    static const bool cached = []() {
+        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+        PSID adminGroup = nullptr;
+        if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                      0, 0, 0, 0, 0, 0, &adminGroup))
+            return false;
+        BOOL isMember = FALSE;
+        CheckTokenMembership(nullptr, adminGroup, &isMember);
+        FreeSid(adminGroup);
+        return isMember != FALSE;
+    }();
+    return cached;
 }
 
 bool IsWindowsLightTheme(const wchar_t* valueName) {
@@ -641,6 +652,7 @@ bool IsWindowsLightTheme(const wchar_t* valueName) {
 }
 
 void TrimProcessMemory() {
+    _heapmin();
     HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }
@@ -1026,7 +1038,15 @@ void SnapshotShmClient::WriteMotherboard(const SystemSnapshot& s, bool fanManual
     _view->fansHasBaseline = s.fans.hasTrustedBiosBaseline ? 1 : 0;
     _view->ramAvailable = s.ramRgb.available ? 1 : 0;
     _view->ramDimmCount = (uint8_t)std::min<size_t>(s.ramRgb.dimms.size(), 8);
-    if (fanManualOverride) _view->fanManualOverrideActive = 1;
+    bool anyManual = fanManualOverride;
+    if (s.fans.connected && !s.fans.channels.empty()) {
+        for (const auto& c : s.fans.channels) {
+            if (!c.isAuto) { anyManual = true; break; }
+        }
+        _view->fanManualOverrideActive = anyManual ? 1 : 0;
+    } else if (fanManualOverride) {
+        _view->fanManualOverrideActive = 1;
+    }
     _view->cpuTempC = s.fans.cpuTempC;
     _view->sysTempC = s.fans.systemTempC;
     _view->vrmTempC = s.fans.vrmTempC;

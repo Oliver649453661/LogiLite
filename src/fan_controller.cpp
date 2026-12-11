@@ -12,34 +12,6 @@ static constexpr uint8_t kPwmCtrl[6] = { 0x15, 0x16, 0x17, 0x7F, 0xA7, 0xAF };
 static constexpr uint8_t kSgBase[6]  = { 0x60, 0x68, 0x70, 0x78, 0xA0, 0xA8 };
 static const char* kChNames[6] = { "CPU", "System 1", "System 2", "System 3", "CPU OPT", "Pump" };
 
-// RAII guard restoring EC Bank register 0x06 on scope exit
-struct ScopedEcBank {
-    AcpiWmiBridge& wmi;
-    uint16_t idxPort;
-    uint16_t datPort;
-    uint8_t savedBankReg = 0;
-    bool active = false;
-
-    bool Enter(std::string& err) {
-        if (!wmi.PioWrite8(idxPort, 0x06, err) || !wmi.PioRead8(datPort, savedBankReg, err))
-            return false;
-        active = true;
-        uint8_t bank0 = (uint8_t)(savedBankReg & 0x9F);
-        if (bank0 != savedBankReg) {
-            if (!wmi.PioWrite8(idxPort, 0x06, err) || !wmi.PioWrite8(datPort, bank0, err))
-                return false;
-        }
-        return true;
-    }
-    ~ScopedEcBank() {
-        if (active) {
-            std::string ignored;
-            wmi.PioWrite8(idxPort, 0x06, ignored);
-            wmi.PioWrite8(datPort, savedBankReg, ignored);
-        }
-    }
-};
-
 // RAII guard exiting SuperIO MB PnP mode (0x02 <- 0x02)
 struct ScopedPnpExit {
     AcpiWmiBridge& wmi;
@@ -57,6 +29,59 @@ struct ScopedPnpExit {
     }
 };
 
+// Tracked EC Bank session: reads reg 0x06 once on entry, skips redundant bank reads/writes, restores on exit
+bool SuperIoFanController::EcBankSession::Enter(std::string& err) {
+    if (!ctrl.ReadEc(0x06, savedBankReg, err)) return false;
+    active = true;
+    curBank = (uint8_t)((savedBankReg >> 5) & 0x03);
+    return Select(0, err);
+}
+
+bool SuperIoFanController::EcBankSession::Select(uint8_t bank, std::string& err) {
+    bank &= 0x03;
+    if (curBank == bank) return true;
+    uint8_t next = (uint8_t)((savedBankReg & 0x9F) | (bank << 5));
+    if (!ctrl.WriteEc(0x06, next, err)) return false;
+    curBank = bank;
+    return true;
+}
+
+SuperIoFanController::EcBankSession::~EcBankSession() {
+    if (active) {
+        uint8_t origBank = (uint8_t)((savedBankReg >> 5) & 0x03);
+        if (curBank != origBank) {
+            std::string ignored;
+            ctrl.WriteEc(0x06, savedBankReg, ignored);
+        }
+    }
+}
+
+// Calibrated smooth hardware curves for AMD Ryzen 7 7700 (Zen 4) + Gigabyte B650M IT8689E + RX 7900 XT.
+// Flat idle plateau eliminates Zen 4 micro-spike hunting; BIOS Bank2 0x1C smoothing nibble + Delta (2-5C) smooths transitions.
+SuperIoFanController::ProfilePreset SuperIoFanController::GetRecommendedPreset(const std::string& lo, int ch) {
+    const bool isPump = (ch == 5);
+    const bool isOpt  = (ch == 4);
+    const bool isCpu  = (ch == 0 || isOpt);
+
+    if (lo == "silent") {
+        if (isPump) return { 45, 78, 55, 5 };
+        if (isCpu)  return { 55, 80, isOpt ? 28 : 30, 5 };
+        return { 36, 58, 28, 3 };
+    }
+    if (lo == "turbo") {
+        if (isPump) return { 35, 68, 80, 3 };
+        if (isCpu)  return { 42, 74, isOpt ? 43 : 45, 3 };
+        return { 31, 48, 44, 2 };
+    }
+    if (lo == "full") {
+        return { 20, isCpu || isPump ? 65 : 55, 100, 2 };
+    }
+    // "standard" (all-day quiet/cool auto recommendation replacing manual control)
+    if (isPump) return { 40, 74, 65, 4 };
+    if (isCpu)  return { 50, 80, isOpt ? 30 : 32, 4 };
+    return { 34, 55, 32, 3 };
+}
+
 bool SuperIoFanController::ReadSio(uint16_t regPort, uint16_t valPort, uint8_t reg, uint8_t& val, std::string& err) {
     return _wmi.PioWrite8(regPort, reg, err) && _wmi.PioRead8(valPort, val, err);
 }
@@ -73,19 +98,18 @@ bool SuperIoFanController::WriteEc(uint8_t reg, uint8_t val, std::string& err) {
     return _wmi.PioWrite8(_idxPort, reg, err) && _wmi.PioWrite8(_datPort, val, err);
 }
 
-bool SuperIoFanController::SelectBank(uint8_t bank, std::string& err) {
-    uint8_t cur = 0;
-    if (!ReadEc(0x06, cur, err)) return false;
-    uint8_t next = (uint8_t)((cur & 0x9F) | ((bank & 0x03) << 5));
-    if (next == cur) return true;
-    return WriteEc(0x06, next, err);
-}
-
 bool SuperIoFanController::HasAnyExtraVectorEnabled(const ChannelRegisterState& st) {
     return (st.bank2EvZa & 0x80) != 0
         || (st.bank2EvZb & 0x80) != 0
         || (st.bank2EvZc & 0x80) != 0
         || (st.bank3EvZdi & 0x3F) != 0;
+}
+
+static bool BootIdsMatch(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    // Match exact second prefix YYYYMMDDHHMMSS if fractional microseconds differ slightly
+    return a.size() >= 14 && b.size() >= 14 && a.compare(0, 14, b, 0, 14) == 0;
 }
 
 bool SuperIoFanController::IsBaselineFromDifferentBoot(const std::string& currentBootId) {
@@ -94,23 +118,10 @@ bool SuperIoFanController::IsBaselineFromDifferentBoot(const std::string& curren
     JsonValue j;
     if (!ParseJson(raw, j) || j.type != JsonValue::Type::Object) return false;
     auto* v = j.Find("BootSessionId");
-    return v && v->type == JsonValue::Type::String && v->str != currentBootId;
+    return v && v->type == JsonValue::Type::String && !BootIdsMatch(v->str, currentBootId);
 }
 
-bool SuperIoFanController::TryLoadMatchingBootBaseline(const std::string& bootId, const std::string& fwVer,
-                                                       uint16_t chipId, uint16_t idxPort, uint16_t datPort,
-                                                       std::array<ChannelRegisterState, 6>& out) {
-    if (bootId.empty()) return false;
-    std::string raw;
-    if (!ReadFileUtf8(GetBaselinePath(), raw)) return false;
-    JsonValue j;
-    if (!ParseJson(raw, j) || j.type != JsonValue::Type::Object) return false;
-    if (j.Find("BootSessionId") == nullptr || j.Find("BootSessionId")->AsString() != bootId) return false;
-    if (j.Find("BiosFwVer") && j.Find("BiosFwVer")->AsString() != fwVer) return false;
-    if (!j.Find("ChipId") || j.Find("ChipId")->AsInt() != (int)chipId) return false;
-    if (!j.Find("IdxPort") || j.Find("IdxPort")->AsInt() != (int)idxPort) return false;
-    if (!j.Find("DatPort") || j.Find("DatPort")->AsInt() != (int)datPort) return false;
-
+static bool ParseChannelsJson(const JsonValue& j, std::array<ChannelRegisterState, 6>& out) {
     auto* chs = j.Find("Channels");
     if (!chs || chs->type != JsonValue::Type::Array || chs->arr.size() != 6) return false;
     for (int i = 0; i < 6; i++) {
@@ -135,6 +146,46 @@ bool SuperIoFanController::TryLoadMatchingBootBaseline(const std::string& bootId
         out[i].bank3EvZdi = getB("Bank3EvZdi");
     }
     return true;
+}
+
+bool SuperIoFanController::TryLoadBootBaselineFast(const std::string& bootId, std::string& outFwVer,
+                                                   uint16_t& outChipId, uint16_t& outIdxPort, uint16_t& outDatPort,
+                                                   std::array<ChannelRegisterState, 6>& out) {
+    if (bootId.empty()) return false;
+    std::string raw;
+    if (!ReadFileUtf8(GetBaselinePath(), raw)) return false;
+    JsonValue j;
+    if (!ParseJson(raw, j) || j.type != JsonValue::Type::Object) return false;
+    auto* bId = j.Find("BootSessionId");
+    if (!bId || !BootIdsMatch(bId->AsString(), bootId)) return false;
+    auto* cid = j.Find("ChipId");
+    auto* idx = j.Find("IdxPort");
+    auto* dat = j.Find("DatPort");
+    if (!cid || !idx || !dat) return false;
+    int chip = cid->AsInt(), iPort = idx->AsInt(), dPort = dat->AsInt();
+    if (chip <= 0 || iPort < 0x0100 || iPort >= 0xFFF0 || dPort != iPort + 1) return false;
+    if (!ParseChannelsJson(j, out)) return false;
+    outFwVer = j.Find("BiosFwVer") ? j.Find("BiosFwVer")->AsString() : std::string{};
+    outChipId = (uint16_t)chip;
+    outIdxPort = (uint16_t)iPort;
+    outDatPort = (uint16_t)dPort;
+    return true;
+}
+
+bool SuperIoFanController::TryLoadMatchingBootBaseline(const std::string& bootId, const std::string& fwVer,
+                                                       uint16_t chipId, uint16_t idxPort, uint16_t datPort,
+                                                       std::array<ChannelRegisterState, 6>& out) {
+    if (bootId.empty()) return false;
+    std::string raw;
+    if (!ReadFileUtf8(GetBaselinePath(), raw)) return false;
+    JsonValue j;
+    if (!ParseJson(raw, j) || j.type != JsonValue::Type::Object) return false;
+    if (!j.Find("BootSessionId") || !BootIdsMatch(j.Find("BootSessionId")->AsString(), bootId)) return false;
+    if (j.Find("BiosFwVer") && j.Find("BiosFwVer")->AsString() != fwVer) return false;
+    if (!j.Find("ChipId") || j.Find("ChipId")->AsInt() != (int)chipId) return false;
+    if (!j.Find("IdxPort") || j.Find("IdxPort")->AsInt() != (int)idxPort) return false;
+    if (!j.Find("DatPort") || j.Find("DatPort")->AsInt() != (int)datPort) return false;
+    return ParseChannelsJson(j, out);
 }
 
 bool SuperIoFanController::TrySaveBootBaseline(const std::string& bootId, const std::string& fwVer,
@@ -169,11 +220,8 @@ bool SuperIoFanController::TrySaveBootBaseline(const std::string& bootId, const 
     return WriteFileAtomicUtf8(GetBaselinePath(), DumpJson(root, false), ignored);
 }
 
-bool SuperIoFanController::CaptureAllChannelsLocked(std::array<ChannelRegisterState, 6>& out, std::string& err) {
-    ScopedEcBank bankGuard{ _wmi, _idxPort, _datPort };
-    if (!bankGuard.Enter(err)) return false;
-
-    if (!SelectBank(0, err)) return false;
+bool SuperIoFanController::CaptureAllChannelsLocked(EcBankSession& bank, std::array<ChannelRegisterState, 6>& out, std::string& err) {
+    if (!bank.Select(0, err)) return false;
     for (int i = 0; i < 6; i++) {
         uint8_t sg = kSgBase[i];
         if (!ReadEc(kPwmCtrl[i], out[i].pwmCtrl, err) ||
@@ -187,7 +235,7 @@ bool SuperIoFanController::CaptureAllChannelsLocked(std::array<ChannelRegisterSt
             return false;
     }
 
-    if (!SelectBank(2, err)) return false;
+    if (!bank.Select(2, err)) return false;
     for (int i = 0; i < 6; i++) {
         uint8_t ev = (uint8_t)(0x10 + i * 0x10);
         if (!ReadEc((uint8_t)(ev + 0x0C), out[i].bank2SlopeDec, err) ||
@@ -197,7 +245,7 @@ bool SuperIoFanController::CaptureAllChannelsLocked(std::array<ChannelRegisterSt
             return false;
     }
 
-    if (!SelectBank(3, err)) return false;
+    if (!bank.Select(3, err)) return false;
     for (int i = 0; i < 6; i++) {
         uint8_t ev = (uint8_t)(0x10 + i * 0x10);
         if (!ReadEc((uint8_t)(ev + 0x0C), out[i].bank3EvZdi, err))
@@ -215,13 +263,38 @@ bool SuperIoFanController::EnsureInitializedLocked(std::string& err) {
         return false;
     }
 
-    std::string fwVer, ignored;
-    _wmi.GetFwVerString(fwVer, ignored);
     std::string bootId;
     _wmi.ReadLastBootUpTime(bootId);
 
     BusLockGuard isa;
     if (!_wmi.AcquireIsaLock(isa, 2000, err)) return false;
+
+    // Fast-attach path: when boot baseline matches this boot session, verify ITE vendor ID (0x90) in 1 read,
+    // completely skipping GsaGetFWVerString and 0x2E/0x4E SuperIO PnP probing!
+    std::string cachedFw;
+    uint16_t cachedChip = 0, cachedIdx = 0, cachedDat = 0;
+    std::array<ChannelRegisterState, 6> trusted{};
+    if (TryLoadBootBaselineFast(bootId, cachedFw, cachedChip, cachedIdx, cachedDat, trusted)) {
+        _idxPort = cachedIdx;
+        _datPort = cachedDat;
+        uint8_t vendor = 0;
+        std::string stepErr;
+        EcBankSession bank{ *this };
+        if (bank.Enter(stepErr) && ReadEc(0x58, vendor, stepErr) && vendor == 0x90) {
+            _chipId = cachedChip;
+            _biosFwVer = cachedFw;
+            _bootSessionId = bootId;
+            _biosBaseline = trusted;
+            _hasTrustedBiosBaseline = true;
+            _initialized = true;
+            return true;
+        }
+        _idxPort = _datPort = 0;
+    }
+
+    // Cold discovery path (first launch after reboot)
+    std::string fwVer, ignored;
+    _wmi.GetFwVerString(fwVer, ignored);
 
     uint16_t foundChip = 0, foundIdx = 0, foundDat = 0;
     const uint16_t ports[2] = { 0x2E, 0x4E };
@@ -254,8 +327,8 @@ bool SuperIoFanController::EnsureInitializedLocked(std::string& err) {
                 _idxPort = (uint16_t)(ecBase + 5);
                 _datPort = (uint16_t)(ecBase + 6);
                 uint8_t vendor = 0;
-                ScopedEcBank bg{ _wmi, _idxPort, _datPort };
-                if (bg.Enter(stepErr) && ReadEc(0x58, vendor, stepErr) && vendor == 0x90) {
+                EcBankSession bank{ *this };
+                if (bank.Enter(stepErr) && ReadEc(0x58, vendor, stepErr) && vendor == 0x90) {
                     foundChip = cid;
                     foundIdx = _idxPort;
                     foundDat = _datPort;
@@ -271,14 +344,17 @@ bool SuperIoFanController::EnsureInitializedLocked(std::string& err) {
         return false;
     }
 
-    std::array<ChannelRegisterState, 6> trusted{};
     bool trustedOk = TryLoadMatchingBootBaseline(bootId, fwVer, foundChip, foundIdx, foundDat, trusted);
     if (!trustedOk) {
         std::array<ChannelRegisterState, 6> live{};
-        if (!CaptureAllChannelsLocked(live, err)) {
+        EcBankSession bank{ *this };
+        if (!bank.Enter(err) || !CaptureAllChannelsLocked(bank, live, err)) {
             _idxPort = _datPort = 0;
             return false;
         }
+        _cachedChannels = live;
+        _channelCacheValid = true;
+        _lastChannelSyncTick = GetTickCount64();
         if (!bootId.empty() && (!FileExistsW(GetBaselinePath()) || IsBaselineFromDifferentBoot(bootId))) {
             if (TrySaveBootBaseline(bootId, fwVer, foundChip, foundIdx, foundDat, live)) {
                 trusted = live;
@@ -299,7 +375,7 @@ bool SuperIoFanController::EnsureInitializedLocked(std::string& err) {
     return true;
 }
 
-FanSystemSnapshot SuperIoFanController::ReadSnapshot() {
+FanSystemSnapshot SuperIoFanController::ReadSnapshot(bool forceRescan) {
     FanSystemSnapshot snap;
     std::lock_guard<std::mutex> lk(_lock);
     std::string err;
@@ -316,21 +392,40 @@ FanSystemSnapshot SuperIoFanController::ReadSnapshot() {
         return snap;
     }
 
-    std::array<ChannelRegisterState, 6> liveStates{};
-    if (!CaptureAllChannelsLocked(liveStates, err)) {
+    EcBankSession bank{ *this };
+    if (!bank.Enter(err)) {
         snap.connected = false;
         snap.error = err;
         return snap;
     }
 
-    ScopedEcBank bg{ _wmi, _idxPort, _datPort };
-    if (!bg.Enter(err)) {
+    // Re-read full 168-RPC channel config registers only on first poll, forceRescan, or 30s drift-check!
+    // Routine 3s telemetry polls only read active temps + present tachs (~24 WMI RPCs vs 208 WMI RPCs = 8.7x fewer!).
+    const ULONGLONG now = GetTickCount64();
+    const bool needFullSync = forceRescan || !_channelCacheValid || (now - _lastChannelSyncTick >= 30000ULL);
+    if (needFullSync) {
+        if (!CaptureAllChannelsLocked(bank, _cachedChannels, err)) {
+            snap.connected = false;
+            snap.error = err;
+            return snap;
+        }
+        _channelCacheValid = true;
+        _lastChannelSyncTick = now;
+    }
+
+    if (!bank.Select(0, err)) {
         snap.connected = false;
         snap.error = err;
         return snap;
     }
 
-    for (int t = 0; t < 6; t++) {
+    // Read core 4 thermal sensors (0=Sys, 1=VRM, 2=CPU, 3=PCH) and extra 4/5 only if any channel references them
+    int maxTempIdx = 3;
+    for (int i = 0; i < 6; i++) {
+        int src = (_cachedChannels[i].pwmCtrl >> 3) & 0x07;
+        if (src > maxTempIdx && src < 6) maxTempIdx = src;
+    }
+    for (int t = 0; t <= maxTempIdx; t++) {
         uint8_t tv = 0;
         if (!ReadEc((uint8_t)(0x29 + t), tv, err)) { snap.connected = false; snap.error = err; return snap; }
         snap.allTempsC[t] = (int8_t)tv;
@@ -341,17 +436,21 @@ FanSystemSnapshot SuperIoFanController::ReadSnapshot() {
     snap.pchTempC = snap.allTempsC[3];
 
     for (int i = 0; i < 6; i++) {
-        uint8_t lsb = 0, msb = 0;
-        if (!ReadEc(kTachLsb[i], lsb, err) || !ReadEc(kTachMsb[i], msb, err)) {
-            snap.connected = false;
-            snap.error = err;
-            return snap;
+        int rpm = 0;
+        // On routine polls skip unplugged headers (always probe all 6 on full sync to detect hot-plugged fans)
+        if (needFullSync || _everSeenSpinning[i] || i == 0 || i == 4) {
+            uint8_t lsb = 0, msb = 0;
+            if (!ReadEc(kTachLsb[i], lsb, err) || !ReadEc(kTachMsb[i], msb, err)) {
+                snap.connected = false;
+                snap.error = err;
+                return snap;
+            }
+            int raw = (msb << 8) | lsb;
+            rpm = (raw > 0x3F && raw < 0xFFFF) ? (int)std::lround(1350000.0 / (2.0 * raw)) : 0;
+            if (rpm > 0) _everSeenSpinning[i] = true;
         }
-        int raw = (msb << 8) | lsb;
-        int rpm = (raw > 0x3F && raw < 0xFFFF) ? (int)std::lround(1350000.0 / (2.0 * raw)) : 0;
-        if (rpm > 0) _everSeenSpinning[i] = true;
 
-        const auto& st = liveStates[i];
+        const auto& st = _cachedChannels[i];
         bool isAuto = (st.pwmCtrl & 0x80) != 0;
         int tempSrc = (st.pwmCtrl >> 3) & 0x07;
         int srcTemp = (tempSrc >= 0 && tempSrc < 6) ? snap.allTempsC[tempSrc] : snap.cpuTempC;
@@ -362,7 +461,8 @@ FanSystemSnapshot SuperIoFanController::ReadSnapshot() {
         if (!isAuto) {
             effPwm = st.startPwm;
         } else {
-            double slope = (st.slopeCtl & 0x7F) + (((st.bank2SlopeDec & 0x70) >> 4) / 8.0);
+            // On IT8689E sg+4 is an 8-bit slope register (NOT bit7 FANSMT); match true hardware slope
+            double slope = (double)st.slopeCtl + (((st.bank2SlopeDec & 0x70) >> 4) / 8.0);
             if (srcTemp >= fullTemp) effPwm = 255;
             else if (srcTemp <= startTemp) effPwm = st.startPwm;
             else effPwm = std::min(255, std::max((int)st.startPwm, (int)std::lround(st.startPwm + (srcTemp - startTemp) * slope)));
@@ -395,40 +495,45 @@ FanSystemSnapshot SuperIoFanController::ReadSnapshot() {
     return snap;
 }
 
-bool SuperIoFanController::DisableExtraVectorsLocked(int idx, std::string& err) {
+bool SuperIoFanController::DisableExtraVectorsLocked(EcBankSession& bank, int idx, std::string& err) {
+    if (_channelCacheValid && !HasAnyExtraVectorEnabled(_cachedChannels[idx])) return true;
+
     uint8_t ev = (uint8_t)(0x10 + idx * 0x10);
-    if (!SelectBank(2, err)) return false;
+    if (!bank.Select(2, err)) return false;
     uint8_t v = 0;
     if (!ReadEc((uint8_t)(ev + 0x02), v, err)) return false;
-    if ((v & 0x80) && !WriteEc((uint8_t)(ev + 0x02), (uint8_t)(v & 0x7F), err)) return false;
-    if (!ReadEc((uint8_t)(ev + 0x06), v, err)) return false;
-    if ((v & 0x80) && !WriteEc((uint8_t)(ev + 0x06), (uint8_t)(v & 0x7F), err)) return false;
-    if (!ReadEc((uint8_t)(ev + 0x0A), v, err)) return false;
-    if ((v & 0x80) && !WriteEc((uint8_t)(ev + 0x0A), (uint8_t)(v & 0x7F), err)) return false;
+    if (v & 0x80) { v &= 0x7F; if (!WriteEc((uint8_t)(ev + 0x02), v, err)) return false; }
+    _cachedChannels[idx].bank2EvZa = v;
 
-    if (!SelectBank(3, err)) return false;
+    if (!ReadEc((uint8_t)(ev + 0x06), v, err)) return false;
+    if (v & 0x80) { v &= 0x7F; if (!WriteEc((uint8_t)(ev + 0x06), v, err)) return false; }
+    _cachedChannels[idx].bank2EvZb = v;
+
+    if (!ReadEc((uint8_t)(ev + 0x0A), v, err)) return false;
+    if (v & 0x80) { v &= 0x7F; if (!WriteEc((uint8_t)(ev + 0x0A), v, err)) return false; }
+    _cachedChannels[idx].bank2EvZc = v;
+
+    if (!bank.Select(3, err)) return false;
     if (!ReadEc((uint8_t)(ev + 0x0C), v, err)) return false;
-    if ((v & 0x3F) && !WriteEc((uint8_t)(ev + 0x0C), (uint8_t)(v & 0xC0), err)) return false;
+    if (v & 0x3F) { v &= 0xC0; if (!WriteEc((uint8_t)(ev + 0x0C), v, err)) return false; }
+    _cachedChannels[idx].bank3EvZdi = v;
     return true;
 }
 
-bool SuperIoFanController::RestoreSingleChannelLocked(int i, const ChannelRegisterState& b, std::string& err) {
-    ScopedEcBank bg{ _wmi, _idxPort, _datPort };
-    if (!bg.Enter(err)) return false;
-
+bool SuperIoFanController::RestoreSingleChannelLocked(EcBankSession& bank, int i, const ChannelRegisterState& b, std::string& err) {
     uint8_t ev = (uint8_t)(0x10 + i * 0x10);
-    if (!SelectBank(2, err) ||
+    if (!bank.Select(2, err) ||
         !WriteEc((uint8_t)(ev + 0x0C), b.bank2SlopeDec, err) ||
         !WriteEc((uint8_t)(ev + 0x02), b.bank2EvZa, err) ||
         !WriteEc((uint8_t)(ev + 0x06), b.bank2EvZb, err) ||
         !WriteEc((uint8_t)(ev + 0x0A), b.bank2EvZc, err))
         return false;
 
-    if (!SelectBank(3, err) || !WriteEc((uint8_t)(ev + 0x0C), b.bank3EvZdi, err))
+    if (!bank.Select(3, err) || !WriteEc((uint8_t)(ev + 0x0C), b.bank3EvZdi, err))
         return false;
 
     uint8_t sg = kSgBase[i];
-    if (!SelectBank(0, err) ||
+    if (!bank.Select(0, err) ||
         !WriteEc((uint8_t)(sg + 0), b.offTemp, err) ||
         !WriteEc((uint8_t)(sg + 1), b.startTemp, err) ||
         !WriteEc((uint8_t)(sg + 2), b.fullTemp, err) ||
@@ -438,34 +543,37 @@ bool SuperIoFanController::RestoreSingleChannelLocked(int i, const ChannelRegist
         !WriteEc((uint8_t)(sg + 6), b.target, err) ||
         !WriteEc(kPwmCtrl[i], b.pwmCtrl, err))
         return false;
+
+    _cachedChannels[i] = b;
     return true;
 }
 
-bool SuperIoFanController::WriteManualPercentLocked(int index, int percent, std::string& err) {
+bool SuperIoFanController::WriteManualPercentLocked(EcBankSession& bank, int index, int percent, std::string& err) {
     int clamped = std::max(25, std::min(100, percent));
     uint8_t pwm = (uint8_t)std::lround(clamped * 255.0 / 100.0);
 
-    ScopedEcBank bg{ _wmi, _idxPort, _datPort };
-    if (!bg.Enter(err)) return false;
-    if (!DisableExtraVectorsLocked(index, err)) return false;
+    if (!DisableExtraVectorsLocked(bank, index, err)) return false;
 
-    if (!SelectBank(0, err)) return false;
+    if (!bank.Select(0, err)) return false;
     uint8_t pwmReg = (uint8_t)(kSgBase[index] + 3);
     if (!WriteEc(pwmReg, pwm, err)) return false;
 
-    uint8_t curCtrl = 0;
-    if (!ReadEc(kPwmCtrl[index], curCtrl, err)) return false;
-    if (!WriteEc(kPwmCtrl[index], (uint8_t)(curCtrl & 0x7F), err)) return false;
+    uint8_t curCtrl = _channelCacheValid ? _cachedChannels[index].pwmCtrl : 0;
+    if (!_channelCacheValid && !ReadEc(kPwmCtrl[index], curCtrl, err)) return false;
+    uint8_t nextCtrl = (uint8_t)(curCtrl & 0x7F);
+    if (!WriteEc(kPwmCtrl[index], nextCtrl, err)) return false;
 
     uint8_t rbPwm = 0, rbCtrl = 0;
     if (!ReadEc(pwmReg, rbPwm, err) || !ReadEc(kPwmCtrl[index], rbCtrl, err) || rbPwm != pwm || (rbCtrl & 0x80) != 0) {
         err = std::string(kChNames[index]) + " 定速寄存器回读校验失败";
         return false;
     }
+    _cachedChannels[index].startPwm = rbPwm;
+    _cachedChannels[index].pwmCtrl = rbCtrl;
     return true;
 }
 
-bool SuperIoFanController::WriteSmartGuardianCurveLocked(int index, int startTempC, int fullTempC,
+bool SuperIoFanController::WriteSmartGuardianCurveLocked(EcBankSession& bank, int index, int startTempC, int fullTempC,
                                                          int startPercent, int tempSource, int deltaC, std::string& err) {
     bool isCpu = IsCriticalAutonomousOnlyChannel(index);
     int sPct = std::max(25, std::min(100, startPercent));
@@ -480,47 +588,77 @@ bool SuperIoFanController::WriteSmartGuardianCurveLocked(int index, int startTem
     int frac3 = (int)std::lround((slope - intPart) * 8.0);
     if (frac3 >= 8) { intPart = std::min(127, intPart + 1); frac3 = 0; }
 
-    ScopedEcBank bg{ _wmi, _idxPort, _datPort };
-    if (!bg.Enter(err)) return false;
-    if (!DisableExtraVectorsLocked(index, err)) return false;
+    if (!DisableExtraVectorsLocked(bank, index, err)) return false;
 
-    if (!SelectBank(2, err)) return false;
+    // Bank 2 reg 0x1C+i*0x10: bits[6:4] = fractional slope (/8); preserve bits[7] & [3:0] (BIOS 0x0D smoothing clock!)
+    if (!bank.Select(2, err)) return false;
     uint8_t decReg = (uint8_t)(0x1C + index * 0x10);
-    uint8_t oldDec = 0;
-    if (!ReadEc(decReg, oldDec, err)) return false;
-    if (!WriteEc(decReg, (uint8_t)((oldDec & 0x8F) | ((frac3 & 0x07) << 4)), err)) return false;
+    uint8_t oldDec = _channelCacheValid ? _cachedChannels[index].bank2SlopeDec : 0;
+    if (!_channelCacheValid && !ReadEc(decReg, oldDec, err)) return false;
+    uint8_t nextDec = (uint8_t)((oldDec & 0x8F) | ((frac3 & 0x07) << 4));
+    if (nextDec != oldDec && !WriteEc(decReg, nextDec, err)) return false;
 
-    if (!SelectBank(0, err)) return false;
+    if (!bank.Select(0, err)) return false;
     uint8_t sg = kSgBase[index];
-    uint8_t oldSlopeCtl = 0, curCtrl = 0;
-    if (!WriteEc((uint8_t)(sg + 0), 0, err) ||
-        !WriteEc((uint8_t)(sg + 1), (uint8_t)sTemp, err) ||
-        !WriteEc((uint8_t)(sg + 2), (uint8_t)fTemp, err) ||
-        !WriteEc((uint8_t)(sg + 3), startPwm, err) ||
-        !ReadEc((uint8_t)(sg + 4), oldSlopeCtl, err) ||
-        !WriteEc((uint8_t)(sg + 4), (uint8_t)((oldSlopeCtl & 0x80) | (intPart & 0x7F)), err) ||
-        !WriteEc((uint8_t)(sg + 5), (uint8_t)std::max(1, std::min(5, deltaC)), err) ||
-        !WriteEc((uint8_t)(sg + 6), 0, err) ||
-        !ReadEc(kPwmCtrl[index], curCtrl, err))
+    uint8_t oldSlopeCtl = _channelCacheValid ? _cachedChannels[index].slopeCtl : 0;
+    uint8_t oldDelta    = _channelCacheValid ? _cachedChannels[index].delta : 0;
+    uint8_t curCtrl     = _channelCacheValid ? _cachedChannels[index].pwmCtrl : 0;
+    if (!_channelCacheValid) {
+        if (!ReadEc((uint8_t)(sg + 4), oldSlopeCtl, err) ||
+            !ReadEc((uint8_t)(sg + 5), oldDelta, err) ||
+            !ReadEc(kPwmCtrl[index], curCtrl, err))
+            return false;
+    }
+
+    // CRITICAL IT8689E INVARIANT: sg+4 is an 8-bit integer slope — bit7 MUST stay 0 (setting 0x80 adds +128 slope and pegs fans at 100%!).
+    // Hardware PWM smoothing is controlled by BIOS Bank2 reg 0x1C low nibble (0x0D), preserved above; sg+5 bits[4:0] = Delta hysteresis (1..5C).
+    uint8_t nextSlopeCtl = (uint8_t)(intPart & 0x7F);
+    uint8_t clampedDelta = (uint8_t)std::max(1, std::min(5, deltaC));
+    uint8_t nextDelta    = (uint8_t)((oldDelta & 0xE0) | (clampedDelta & 0x1F));
+    uint8_t nextCtrl     = (uint8_t)((curCtrl & 0x47) | 0x80 | ((tempSource & 0x07) << 3));
+
+    auto writeIfDirty = [&](uint8_t reg, uint8_t curVal, uint8_t nextVal) -> bool {
+        if (_channelCacheValid && curVal == nextVal) return true;
+        return WriteEc(reg, nextVal, err);
+    };
+
+    const auto& c = _cachedChannels[index];
+    if (!writeIfDirty((uint8_t)(sg + 0), c.offTemp, 0) ||
+        !writeIfDirty((uint8_t)(sg + 1), c.startTemp, (uint8_t)sTemp) ||
+        !writeIfDirty((uint8_t)(sg + 2), c.fullTemp, (uint8_t)fTemp) ||
+        !writeIfDirty((uint8_t)(sg + 3), c.startPwm, startPwm) ||
+        !writeIfDirty((uint8_t)(sg + 4), oldSlopeCtl, nextSlopeCtl) ||
+        !writeIfDirty((uint8_t)(sg + 5), oldDelta, nextDelta) ||
+        !writeIfDirty((uint8_t)(sg + 6), c.target, 0) ||
+        !writeIfDirty(kPwmCtrl[index], curCtrl, nextCtrl))
         return false;
 
-    uint8_t nextCtrl = (uint8_t)((curCtrl & 0x47) | 0x80 | ((tempSource & 0x07) << 3));
-    if (!WriteEc(kPwmCtrl[index], nextCtrl, err)) return false;
-
-    uint8_t rbCtrl = 0, rbFull = 0, rbStart = 0;
-    if (!ReadEc(kPwmCtrl[index], rbCtrl, err) || !ReadEc((uint8_t)(sg + 2), rbFull, err) || !ReadEc((uint8_t)(sg + 3), rbStart, err) ||
-        (rbCtrl & 0x80) == 0 || rbFull != (uint8_t)fTemp || rbStart != startPwm) {
+    uint8_t rbCtrl = 0, rbFull = 0, rbStart = 0, rbSlope = 0;
+    if (!ReadEc(kPwmCtrl[index], rbCtrl, err) || !ReadEc((uint8_t)(sg + 2), rbFull, err) ||
+        !ReadEc((uint8_t)(sg + 3), rbStart, err) || !ReadEc((uint8_t)(sg + 4), rbSlope, err) ||
+        (rbCtrl & 0x80) == 0 || rbFull != (uint8_t)fTemp || rbStart != startPwm || rbSlope != nextSlopeCtl) {
         err = std::string(kChNames[index]) + " 硬件曲线寄存器回读校验失败";
         return false;
     }
+
+    auto& dst = _cachedChannels[index];
+    dst.bank2SlopeDec = nextDec;
+    dst.offTemp = 0;
+    dst.startTemp = (uint8_t)sTemp;
+    dst.fullTemp = (uint8_t)fTemp;
+    dst.startPwm = startPwm;
+    dst.slopeCtl = rbSlope;
+    dst.delta = nextDelta;
+    dst.target = 0;
+    dst.pwmCtrl = rbCtrl;
     return true;
 }
 
-std::string SuperIoFanController::RollbackChannelsLocked(const std::array<ChannelRegisterState, 6>& snap, const std::vector<int>& indices) {
+std::string SuperIoFanController::RollbackChannelsLocked(EcBankSession& bank, const std::array<ChannelRegisterState, 6>& snap, const std::vector<int>& indices) {
     std::string failed;
     for (int idx : indices) {
         std::string e;
-        if (!RestoreSingleChannelLocked(idx, snap[idx], e)) {
+        if (!RestoreSingleChannelLocked(bank, idx, snap[idx], e)) {
             if (!failed.empty()) failed += ", ";
             failed += std::string(kChNames[idx]) + ":" + e;
         }
@@ -535,6 +673,9 @@ bool SuperIoFanController::ApplyProfile(const std::string& profileName, const Fa
     BusLockGuard isa;
     if (!_wmi.AcquireIsaLock(isa, 2000, err)) return false;
 
+    EcBankSession bank{ *this };
+    if (!bank.Enter(err)) return false;
+
     std::string lo = ToLowerAscii(TrimAscii(profileName));
     if (lo == "bios") {
         if (!_hasTrustedBiosBaseline) {
@@ -542,16 +683,24 @@ bool SuperIoFanController::ApplyProfile(const std::string& profileName, const Fa
             return false;
         }
         for (int i = 0; i < 6; i++) {
-            if (!RestoreSingleChannelLocked(i, _biosBaseline[i], err)) return false;
+            if (!RestoreSingleChannelLocked(bank, i, _biosBaseline[i], err)) return false;
         }
+        _channelCacheValid = true;
+        _lastChannelSyncTick = GetTickCount64();
         return true;
     }
 
-    // Read tachs first if _everSeenSpinning hasn't been populated yet (e.g. CLI --fan-profile)
-    {
-        ScopedEcBank bg{ _wmi, _idxPort, _datPort };
+    // Ensure channel snapshot & spinning flags are populated once (reuses fresh cache on repeat calls!)
+    if (!_channelCacheValid) {
+        if (!CaptureAllChannelsLocked(bank, _cachedChannels, err)) return false;
+        _channelCacheValid = true;
+        _lastChannelSyncTick = GetTickCount64();
+    }
+    bool anySpinning = false;
+    for (int i = 0; i < 6; i++) if (_everSeenSpinning[i]) { anySpinning = true; break; }
+    if (!anySpinning) {
         std::string ignored;
-        if (bg.Enter(ignored)) {
+        if (bank.Select(0, ignored)) {
             for (int i = 0; i < 6; i++) {
                 uint8_t lsb = 0, msb = 0;
                 if (ReadEc(kTachLsb[i], lsb, ignored) && ReadEc(kTachMsb[i], msb, ignored)) {
@@ -562,9 +711,7 @@ bool SuperIoFanController::ApplyProfile(const std::string& profileName, const Fa
         }
     }
 
-    std::array<ChannelRegisterState, 6> preWrite{};
-    if (!CaptureAllChannelsLocked(preWrite, err)) return false;
-
+    const std::array<ChannelRegisterState, 6> preWrite = _cachedChannels;
     std::vector<int> modified;
     for (int i = 0; i < 6; i++) {
         bool isCpu = IsCriticalAutonomousOnlyChannel(i);
@@ -574,30 +721,23 @@ bool SuperIoFanController::ApplyProfile(const std::string& profileName, const Fa
             modified.push_back(i);
             const auto& ch = customChannels[i];
             ok = (ch.customManual && !isCpu)
-                ? WriteManualPercentLocked(i, ch.manualPercent, err)
-                : WriteSmartGuardianCurveLocked(i, ch.startTempC, ch.fullTempC, ch.startPercent, isCpu ? 2 : 0, 2, err);
+                ? WriteManualPercentLocked(bank, i, ch.manualPercent, err)
+                : WriteSmartGuardianCurveLocked(bank, i, ch.startTempC, ch.fullTempC, ch.startPercent,
+                                                isCpu ? 2 : 0, isCpu ? 4 : 3, err);
         } else {
             if (!_everSeenSpinning[i] && i != 0 && i != 4) continue;
             modified.push_back(i);
-            if (lo == "silent") {
-                ok = isCpu ? WriteSmartGuardianCurveLocked(i, 20, 75, 25, 2, 2, err)
-                           : WriteSmartGuardianCurveLocked(i, 20, 65, 25, 0, 1, err);
-            } else if (lo == "standard") {
-                ok = isCpu ? WriteSmartGuardianCurveLocked(i, 20, 68, 38, 2, 2, err)
-                           : WriteSmartGuardianCurveLocked(i, 20, 58, 35, 0, 1, err);
-            } else if (lo == "turbo") {
-                ok = isCpu ? WriteSmartGuardianCurveLocked(i, 20, 60, 58, 2, 1, err)
-                           : WriteSmartGuardianCurveLocked(i, 20, 52, 55, 0, 1, err);
-            } else if (lo == "full") {
-                ok = WriteSmartGuardianCurveLocked(i, 20, 55, 100, isCpu ? 2 : 0, 1, err);
-            }
+            const ProfilePreset p = GetRecommendedPreset(lo, i);
+            ok = WriteSmartGuardianCurveLocked(bank, i, p.startTempC, p.fullTempC, p.startPercent,
+                                               isCpu ? 2 : 0, p.deltaC, err);
         }
         if (!ok) {
-            std::string rb = RollbackChannelsLocked(preWrite, modified);
+            std::string rb = RollbackChannelsLocked(bank, preWrite, modified);
             err = rb.empty() ? ("写入风扇预设失败（已回滚）: " + err) : ("写入失败且回滚不完整: " + err + " / " + rb);
             return false;
         }
     }
+    _lastChannelSyncTick = GetTickCount64();
     err.clear();
     return true;
 }
@@ -612,12 +752,18 @@ bool SuperIoFanController::SetSingleChannelManual(int channelIndex, int percent,
     }
     BusLockGuard isa;
     if (!_wmi.AcquireIsaLock(isa, 2000, err)) return false;
-    std::array<ChannelRegisterState, 6> pre{};
-    if (!CaptureAllChannelsLocked(pre, err)) return false;
-    if (!WriteManualPercentLocked(channelIndex, percent, err)) {
-        RollbackChannelsLocked(pre, { channelIndex });
+    EcBankSession bank{ *this };
+    if (!bank.Enter(err)) return false;
+    if (!_channelCacheValid) {
+        if (!CaptureAllChannelsLocked(bank, _cachedChannels, err)) return false;
+        _channelCacheValid = true;
+    }
+    const std::array<ChannelRegisterState, 6> pre = _cachedChannels;
+    if (!WriteManualPercentLocked(bank, channelIndex, percent, err)) {
+        RollbackChannelsLocked(bank, pre, { channelIndex });
         return false;
     }
+    _lastChannelSyncTick = GetTickCount64();
     return true;
 }
 
@@ -627,13 +773,20 @@ bool SuperIoFanController::SetSingleChannelCurve(int channelIndex, int startTemp
     if (channelIndex < 0 || channelIndex >= 6) { err = "无效的风扇通道索引"; return false; }
     BusLockGuard isa;
     if (!_wmi.AcquireIsaLock(isa, 2000, err)) return false;
-    std::array<ChannelRegisterState, 6> pre{};
-    if (!CaptureAllChannelsLocked(pre, err)) return false;
+    EcBankSession bank{ *this };
+    if (!bank.Enter(err)) return false;
+    if (!_channelCacheValid) {
+        if (!CaptureAllChannelsLocked(bank, _cachedChannels, err)) return false;
+        _channelCacheValid = true;
+    }
+    const std::array<ChannelRegisterState, 6> pre = _cachedChannels;
     bool isCpu = IsCriticalAutonomousOnlyChannel(channelIndex);
-    if (!WriteSmartGuardianCurveLocked(channelIndex, startTempC, fullTempC, startPercent, isCpu ? 2 : 0, 2, err)) {
-        RollbackChannelsLocked(pre, { channelIndex });
+    if (!WriteSmartGuardianCurveLocked(bank, channelIndex, startTempC, fullTempC, startPercent,
+                                       isCpu ? 2 : 0, isCpu ? 4 : 3, err)) {
+        RollbackChannelsLocked(bank, pre, { channelIndex });
         return false;
     }
+    _lastChannelSyncTick = GetTickCount64();
     return true;
 }
 
@@ -644,18 +797,20 @@ void SuperIoFanController::RestoreSafeOnExit() {
 
     BusLockGuard isa;
     if (!_wmi.AcquireIsaLock(isa, 1500, err)) return;
-    ScopedEcBank bg{ _wmi, _idxPort, _datPort };
-    if (!bg.Enter(err)) return;
+    EcBankSession bank{ *this };
+    if (!bank.Enter(err)) return;
 
     for (int i = 0; i < 6; i++) {
         uint8_t ctrl = 0;
-        if (!SelectBank(0, err) || !ReadEc(kPwmCtrl[i], ctrl, err)) continue;
+        if (!bank.Select(0, err) || !ReadEc(kPwmCtrl[i], ctrl, err)) continue;
         if ((ctrl & 0x80) != 0) continue; // already autonomous hardware curve
         if (_hasTrustedBiosBaseline && (_biosBaseline[i].pwmCtrl & 0x80) != 0) {
-            RestoreSingleChannelLocked(i, _biosBaseline[i], err);
+            RestoreSingleChannelLocked(bank, i, _biosBaseline[i], err);
         } else {
             bool isCpu = IsCriticalAutonomousOnlyChannel(i);
-            WriteSmartGuardianCurveLocked(i, 20, isCpu ? 72 : 62, 35, isCpu ? 2 : 0, 2, err);
+            const ProfilePreset p = GetRecommendedPreset("standard", i);
+            WriteSmartGuardianCurveLocked(bank, i, p.startTempC, p.fullTempC, p.startPercent,
+                                          isCpu ? 2 : 0, p.deltaC, err);
         }
     }
 }

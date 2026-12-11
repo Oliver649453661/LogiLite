@@ -54,10 +54,13 @@ if ($LASTEXITCODE -ne 0) {
 # 2. Compile & link native single-binary executable (Zero heavy DLLs in static IAT!)
 $cxxFlags = @(
   '-std=c++20',
-  '-O2',
+  '-O3',
+  '-flto=auto',
+  '-fno-rtti',
   '-Wall',
   '-Wextra',
   '-Wno-unused-parameter',
+  '-Wno-stringop-overread',
   '-DUNICODE',
   '-D_UNICODE',
   '-DNOMINMAX',
@@ -67,6 +70,7 @@ $cxxFlags = @(
 )
 
 $ldFlags = @(
+  '-flto=auto',
   '-municode',
   '-mwindows',
   '-static',

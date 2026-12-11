@@ -43,7 +43,7 @@ LRESULT CALLBACK TrayDaemon::WndProcThunk(HWND hw, UINT msg, WPARAM wp, LPARAM l
     return DefWindowProcW(hw, msg, wp, lp);
 }
 
-DWORD TrayDaemon::SpawnOneShotHelper(const std::wstring& args, bool waitForExit, DWORD waitMs) {
+DWORD TrayDaemon::SpawnOneShotHelper(const std::wstring& args, bool waitForExit, DWORD waitMs, UniqueHandle* process) {
     std::wstring exe = GetExePath();
     std::wstring cmd = L"\"" + exe + L"\" " + args;
     std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
@@ -56,7 +56,8 @@ DWORD TrayDaemon::SpawnOneShotHelper(const std::wstring& args, bool waitForExit,
                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         DWORD pid = pi.dwProcessId;
         if (waitForExit) WaitForSingleObject(pi.hProcess, waitMs);
-        CloseHandle(pi.hProcess);
+        if (process) process->Reset(pi.hProcess);
+        else CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         return pid;
     }
@@ -79,10 +80,6 @@ void TrayDaemon::AddTrayIcon() {
 }
 
 void TrayDaemon::UpdateTrayIconAndTip(bool checkLowBattery) {
-    HICON next = CreateBatteryTrayIcon(_lastMouse.connected ? &_lastMouse : nullptr, _config.lowBatteryThreshold);
-    HICON old = _trayHicon;
-    _trayHicon = next;
-
     SharedSnapshotShm snap = {};
     bool hasShm = _shm.ReadCopy(snap);
 
@@ -111,30 +108,58 @@ void TrayDaemon::UpdateTrayIconAndTip(bool checkLowBattery) {
 
     std::wstring tip = line1 + L"\n" + line2;
 
-    NOTIFYICONDATAW nid = {};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = _hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_ICON | NIF_TIP;
-    nid.hIcon = _trayHicon;
-    wcsncpy(nid.szTip, tip.c_str(), _countof(nid.szTip) - 1);
+    // Dirty-check icon signature to avoid redundant SDF rasterization, GDI icon allocs & Explorer RPCs
+    const bool lightTaskbar = IsWindowsLightTheme(L"SystemUsesLightTheme");
+    const uint64_t iconSig =
+        (uint64_t)(_lastMouse.connected ? 1 : 0) |
+        ((uint64_t)(_lastMouse.hasBattery ? 1 : 0) << 1) |
+        ((uint64_t)(lightTaskbar ? 1 : 0) << 2) |
+        ((uint64_t)((uint32_t)_lastMouse.batteryPercent & 0xFFu) << 8) |
+        ((uint64_t)((uint32_t)_lastMouse.chargingState & 0xFFu) << 16) |
+        ((uint64_t)((uint32_t)_config.lowBatteryThreshold & 0xFFu) << 24);
 
+    bool triggerLowWarn = false;
     if (checkLowBattery && _lastMouse.connected && _lastMouse.hasBattery) {
         bool discharging = (_lastMouse.chargingState == ChargingState::Discharging);
         if (discharging && _lastMouse.batteryPercent <= _config.lowBatteryThreshold) {
             if (!_lowBatteryNotified) {
                 _lowBatteryNotified = true;
-                nid.uFlags |= NIF_INFO;
-                nid.dwInfoFlags = NIIF_WARNING;
-                wcsncpy(nid.szInfoTitle, L"鼠标低电量提醒", _countof(nid.szInfoTitle) - 1);
-                wchar_t msg[128];
-                std::swprintf(msg, 128, L"%s 剩余电量 %d%%，请及时充电。",
-                              Utf8ToWide(_lastMouse.deviceName).c_str(), _lastMouse.batteryPercent);
-                wcsncpy(nid.szInfo, msg, _countof(nid.szInfo) - 1);
+                triggerLowWarn = true;
             }
         } else if (_lastMouse.batteryPercent > _config.lowBatteryThreshold + 5) {
             _lowBatteryNotified = false;
         }
+    }
+
+    const bool iconChanged = (_trayHicon == nullptr) || (iconSig != _lastIconSig);
+    const bool tipChanged = (tip != _lastTipText);
+    if (!iconChanged && !tipChanged && !triggerLowWarn) return;
+
+    HICON old = nullptr;
+    if (iconChanged) {
+        old = _trayHicon;
+        _trayHicon = CreateBatteryTrayIcon(_lastMouse.connected ? &_lastMouse : nullptr, _config.lowBatteryThreshold);
+        _lastIconSig = iconSig;
+    }
+    _lastTipText = tip;
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = _hwnd;
+    nid.uID = 1;
+    nid.uFlags = (iconChanged ? NIF_ICON : 0) | (tipChanged ? NIF_TIP : 0);
+    if (nid.uFlags == 0) nid.uFlags = NIF_TIP;
+    nid.hIcon = _trayHicon;
+    wcsncpy(nid.szTip, tip.c_str(), _countof(nid.szTip) - 1);
+
+    if (triggerLowWarn) {
+        nid.uFlags |= NIF_INFO;
+        nid.dwInfoFlags = NIIF_WARNING;
+        wcsncpy(nid.szInfoTitle, L"鼠标低电量提醒", _countof(nid.szInfoTitle) - 1);
+        wchar_t msg[128];
+        std::swprintf(msg, 128, L"%s 剩余电量 %d%%，请及时充电。",
+                      Utf8ToWide(_lastMouse.deviceName).c_str(), _lastMouse.batteryPercent);
+        wcsncpy(nid.szInfo, msg, _countof(nid.szInfo) - 1);
     }
 
     if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
@@ -163,16 +188,18 @@ void TrayDaemon::ToggleOrOpenPanel(bool forceOpen) {
         }
     }
 
-    ULONGLONG now = GetTickCount64();
-    if (now - _lastPanelSpawnTick < 260) return;
-    _lastPanelSpawnTick = now;
+    // The child keeps the panel mutex briefly while draining writes; wait up to 300ms instead of dropping the click!
+    if (_panelProcess.Valid()) {
+        if (WaitForSingleObject(_panelProcess.Get(), 300) == WAIT_TIMEOUT) return;
+        _panelProcess.Reset();
+    }
 
     POINT pt = {};
     GetCursorPos(&pt);
     wchar_t args[160];
     std::swprintf(args, 160, L"--panel --owner-pid %lu --anchor-x %ld --anchor-y %ld",
                   (unsigned long)GetCurrentProcessId(), (long)pt.x, (long)pt.y);
-    DWORD childPid = SpawnOneShotHelper(args, false);
+    DWORD childPid = SpawnOneShotHelper(args, false, 0, &_panelProcess);
     if (childPid != 0) AllowSetForegroundWindow(childPid);
 }
 
@@ -254,6 +281,7 @@ void TrayDaemon::ShowContextMenu() {
         UpdateTrayIconAndTip(false);
     } else if (cmd == CMD_REFRESH_ALL) {
         EnqueueMouseRefresh(true);
+        SpawnOneShotHelper(L"--refresh-mb", false);
     } else if (cmd == CMD_EXIT) {
         PostMessageW(_hwnd, WM_APP_EXIT_DAEMON, 0, 0);
     } else if (cmd >= CMD_DPI_BASE && cmd < CMD_DPI_BASE + 5) {
@@ -344,6 +372,8 @@ void TrayDaemon::OnPowerResume() {
 
 LRESULT TrayDaemon::HandleMessage(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == _msgTaskbarCreated && _msgTaskbarCreated != 0) {
+        _lastIconSig = UINT64_MAX;
+        _lastTipText.clear();
         AddTrayIcon();
         UpdateTrayIconAndTip(false);
         return 0;
@@ -395,7 +425,11 @@ LRESULT TrayDaemon::HandleMessage(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_TIMER:
             if (wp == kTimerMousePoll) {
-                EnqueueMouseRefresh(false);
+                SharedSnapshotShm cur = {};
+                HWND panelHwnd = _shm.ReadCopy(cur) ? reinterpret_cast<HWND>((uintptr_t)cur.panelHwnd) : nullptr;
+                if (!panelHwnd || !IsWindow(panelHwnd)) {
+                    EnqueueMouseRefresh(false);
+                }
             } else if (wp == kTimerMemTrim) {
                 TrimProcessMemory();
             } else if (wp == kTimerPowerResume) {
@@ -506,14 +540,22 @@ int TrayDaemon::Run() {
         nullptr, 64 * 1024, &TrayDaemon::MouseWorkerThunk, this,
         STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
 
-    // Initial lightweight mouse probe + optional boot profile apply via ephemeral helper
+    // Initial lightweight mouse probe + one-time background auto-start cache + optional boot profile apply
     EnqueueMouseRefresh(true);
+    {
+        std::lock_guard<std::mutex> lk(_mouseQMutex);
+        _mouseQ.push([this]() {
+            bool en = IsAutoStartEnabled();
+            if (auto* raw = _shm.Raw()) raw->autoStartState = en ? 2 : 1;
+        });
+    }
+    SetEvent(_mouseQSignal.Get());
     if (_applySavedOnBoot && _config.applyOnStartup) {
         SpawnOneShotHelper(L"--apply-saved", false);
     }
 
     SetTimer(_hwnd, kTimerMousePoll, (UINT)(_config.mousePollIntervalSeconds * 1000), nullptr);
-    SetTimer(_hwnd, kTimerMemTrim, 5000, nullptr);
+    SetTimer(_hwnd, kTimerMemTrim, 60000, nullptr); // low-frequency fallback; active work trims immediately
     TrimProcessMemory();
 
     // Zero-extra-thread message loop: multiplexes Win32 messages & cross-instance _showEvent directly

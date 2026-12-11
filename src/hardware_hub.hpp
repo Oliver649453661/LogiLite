@@ -35,6 +35,7 @@ public:
     bool SetSingleFanManual(int channelIndex, int percent, std::string& err);
     bool SetSingleFanCurve(int channelIndex, int startTempC, int fullTempC, int startPercent, std::string& err);
     void RestoreSafeOnExit();
+    void ShutdownWmi() { _wmi.ShutdownOnCurrentThread(); }
 
     JsonValue RunFullProbeJson();
 

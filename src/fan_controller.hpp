@@ -32,11 +32,19 @@ public:
         return idx == 0 || idx == 4 || idx == 5;
     }
 
-    FanSystemSnapshot ReadSnapshot();
+    FanSystemSnapshot ReadSnapshot(bool forceRescan = false);
     bool ApplyProfile(const std::string& profileName, const FanChannelConfig customChannels[6], std::string& err);
     bool SetSingleChannelManual(int channelIndex, int percent, std::string& err);
     bool SetSingleChannelCurve(int channelIndex, int startTempC, int fullTempC, int startPercent, std::string& err);
     void RestoreSafeOnExit();
+
+    struct ProfilePreset {
+        int startTempC;
+        int fullTempC;
+        int startPercent;
+        int deltaC;
+    };
+    static ProfilePreset GetRecommendedPreset(const std::string& profileLower, int channelIndex);
 
 private:
     AcpiWmiBridge& _wmi;
@@ -51,23 +59,39 @@ private:
 
     bool _hasTrustedBiosBaseline = false;
     std::array<ChannelRegisterState, 6> _biosBaseline{};
+    bool _channelCacheValid = false;
+    std::array<ChannelRegisterState, 6> _cachedChannels{};
+    ULONGLONG _lastChannelSyncTick = 0;
     bool _everSeenSpinning[6] = { false, false, false, false, false, false };
+
+    struct EcBankSession {
+        SuperIoFanController& ctrl;
+        uint8_t savedBankReg = 0;
+        uint8_t curBank = 0xFF;
+        bool active = false;
+        bool Enter(std::string& err);
+        bool Select(uint8_t bank, std::string& err);
+        ~EcBankSession();
+    };
 
     bool ReadSio(uint16_t regPort, uint16_t valPort, uint8_t reg, uint8_t& val, std::string& err);
     bool WriteSio(uint16_t regPort, uint16_t valPort, uint8_t reg, uint8_t val, std::string& err);
     bool ReadEc(uint8_t reg, uint8_t& val, std::string& err);
     bool WriteEc(uint8_t reg, uint8_t val, std::string& err);
-    bool SelectBank(uint8_t bank, std::string& err);
 
     bool EnsureInitializedLocked(std::string& err);
-    bool CaptureAllChannelsLocked(std::array<ChannelRegisterState, 6>& out, std::string& err);
-    bool RestoreSingleChannelLocked(int idx, const ChannelRegisterState& st, std::string& err);
-    bool DisableExtraVectorsLocked(int idx, std::string& err);
-    bool WriteManualPercentLocked(int idx, int percent, std::string& err);
-    bool WriteSmartGuardianCurveLocked(int idx, int startTempC, int fullTempC, int startPercent, int tempSource, int deltaC, std::string& err);
-    std::string RollbackChannelsLocked(const std::array<ChannelRegisterState, 6>& snap, const std::vector<int>& indices);
+    bool CaptureAllChannelsLocked(EcBankSession& bank, std::array<ChannelRegisterState, 6>& out, std::string& err);
+    bool RestoreSingleChannelLocked(EcBankSession& bank, int idx, const ChannelRegisterState& st, std::string& err);
+    bool DisableExtraVectorsLocked(EcBankSession& bank, int idx, std::string& err);
+    bool WriteManualPercentLocked(EcBankSession& bank, int idx, int percent, std::string& err);
+    bool WriteSmartGuardianCurveLocked(EcBankSession& bank, int idx, int startTempC, int fullTempC, int startPercent,
+                                       int tempSource, int deltaC, std::string& err);
+    std::string RollbackChannelsLocked(EcBankSession& bank, const std::array<ChannelRegisterState, 6>& snap, const std::vector<int>& indices);
 
     static bool HasAnyExtraVectorEnabled(const ChannelRegisterState& st);
+    static bool TryLoadBootBaselineFast(const std::string& bootId, std::string& outFwVer,
+                                        uint16_t& outChipId, uint16_t& outIdxPort, uint16_t& outDatPort,
+                                        std::array<ChannelRegisterState, 6>& out);
     static bool TryLoadMatchingBootBaseline(const std::string& bootId, const std::string& fwVer,
                                             uint16_t chipId, uint16_t idxPort, uint16_t datPort,
                                             std::array<ChannelRegisterState, 6>& out);

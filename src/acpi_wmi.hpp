@@ -8,6 +8,7 @@
 
 struct IWbemServices;
 struct IWbemClassObject;
+struct IWbemObjectAccess;
 
 namespace checore {
 
@@ -41,6 +42,8 @@ public:
 
     bool Connect();
     void Disconnect();
+    // Releases all WMI COM proxies and calls CoUninitialize on the exact thread that initialized COM
+    void ShutdownOnCurrentThread();
     bool IsAvailable() const { return _available; }
     std::string LastError() const;
 
@@ -61,14 +64,40 @@ private:
     mutable std::mutex _lock;
     bool _available = false;
     bool _comOwned = false;
+    DWORD _comThreadId = 0;
     std::string _lastError;
     std::wstring _instancePath;
 
     IWbemServices* _svc = nullptr;
     IWbemClassObject* _gsaClass = nullptr;
 
+    struct FastPropSlot {
+        LONG handle = 0;
+        long cimType = 0;
+        bool valid = false;
+    };
+    struct CachedMethodIn {
+        wchar_t* bstrName = nullptr;
+        IWbemClassObject* obj = nullptr;
+        IWbemObjectAccess* acc = nullptr;
+        FastPropSlot pPort, pData, pBus, pAddr, pCmd;
+    };
+
+    // Pre-cached BSTRs, reusable method input instances & IWbemObjectAccess handles (zero VARIANT/string-hash per reg I/O!)
+    wchar_t* _bstrInstPath = nullptr;
+    CachedMethodIn _mPioRead8;
+    CachedMethodIn _mPioWrite8;
+    CachedMethodIn _mSmbReadByte;
+    CachedMethodIn _mSmbWriteByte;
+    CachedMethodIn _mSmbWriteWord;
+    FastPropSlot _outPioData;
+    FastPropSlot _outSmbRet;
+    bool _pioWriteNoOutUnsupported = false;
+
     bool EnsureConnectedLocked();
     void DisconnectLocked();
+    void CacheMethodTemplatesLocked();
+    bool ExecCachedLocked(wchar_t* methodBstr, IWbemClassObject* inObj, IWbemClassObject** outObj);
 };
 
 } // namespace checore

@@ -5,6 +5,29 @@
 
 namespace checore {
 
+namespace {
+// Cross-process HID++ bus lock so TrayDaemon, --panel & CLI helpers never interleave packets on the same receiver
+struct ScopedMouseBusLock {
+    HANDLE mtx = nullptr;
+    bool owned = false;
+    explicit ScopedMouseBusLock(DWORD timeoutMs = 2000) {
+        mtx = CreateMutexW(nullptr, FALSE, L"Local\\CheCore_Mouse_Hid_Mutex");
+        if (mtx) {
+            DWORD wr = WaitForSingleObject(mtx, timeoutMs);
+            owned = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+        }
+    }
+    ~ScopedMouseBusLock() {
+        if (mtx) {
+            if (owned) ReleaseMutex(mtx);
+            CloseHandle(mtx);
+        }
+    }
+    ScopedMouseBusLock(const ScopedMouseBusLock&) = delete;
+    ScopedMouseBusLock& operator=(const ScopedMouseBusLock&) = delete;
+};
+} // namespace
+
 uint16_t HidppClient::Crc16Ccitt(const uint8_t* data, size_t len) {
     uint16_t crc = 0xFFFF;
     for (size_t i = 0; i < len; i++) {
@@ -18,12 +41,20 @@ uint16_t HidppClient::Crc16Ccitt(const uint8_t* data, size_t len) {
 }
 
 void HidppClient::InvalidateConnectionLocked() {
+    _cachedHandle.Reset();
+    _lastVerifiedTick = 0;
     _cachedPath.clear();
     _cachedPid = 0;
     _cachedDevIdx = 0;
     _cachedName.clear();
     _cachedProtoVer.clear();
     _featureMap.clear();
+    _hasDpiRangeCache = false;
+    _hasRatesCache = false;
+    _cachedSupportedRates.clear();
+    _hasOnboardDescCache = false;
+    _hasSlot1Cache = false;
+    _hasOnboardModeCache = false;
 }
 
 bool HidppClient::CommandLocked(HANDLE h, uint8_t devIdx, uint8_t featIdx, uint8_t fnId,
@@ -53,23 +84,30 @@ bool HidppClient::CommandLocked(HANDLE h, uint8_t devIdx, uint8_t featIdx, uint8
         if (buf[1] != devIdx) continue;
         if (buf[2] == featIdx && buf[3] == req[3]) {
             std::memcpy(resp, buf, 20);
+            _lastVerifiedTick = GetTickCount64();
             return true;
         }
         if (buf[2] == 0xFF && buf[3] == featIdx && buf[4] == req[3])
             return false; // HID++ 2.0 error packet
+        if (buf[0] == 0x10 && buf[2] == 0x8F)
+            return false; // HID++ 1.0 error packet (offline slot — fail fast in <2ms!)
     }
     return false;
 }
 
-UniqueHandle HidppClient::EnsureConnectedLocked() {
+HANDLE HidppClient::EnsureConnectedLocked() {
     const uint8_t pingArgs[3] = { 0x00, 0x00, 0x5A };
-    if (!_cachedPath.empty()) {
+    if (_cachedHandle.Valid() && !_cachedPath.empty()) {
+        // Reuse persistent handle directly (zero pre-Ping RF round-trip!); callers auto-reconnect if a live command fails.
+        return _cachedHandle.Get();
+    } else if (!_cachedPath.empty()) {
         UniqueHandle h = hid::OpenOverlapped(_cachedPath);
         if (h.Valid()) {
             uint8_t ping[20] = {};
-            if (CommandLocked(h.Get(), _cachedDevIdx, 0, 1, pingArgs, 3, ping, 320) &&
+            if (CommandLocked(h.Get(), _cachedDevIdx, 0, 1, pingArgs, 3, ping, 120) &&
                 ping[2] == 0x00 && ping[6] == 0x5A) {
-                return h;
+                _cachedHandle = std::move(h);
+                return _cachedHandle.Get();
             }
         }
         InvalidateConnectionLocked();
@@ -88,8 +126,18 @@ UniqueHandle HidppClient::EnsureConnectedLocked() {
         for (int i = 0; i < 7; i++) {
             uint8_t idx = indices[i];
             uint8_t ping[20] = {};
-            if (!CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, 320)) continue;
-            if (ping[2] != 0x00 || ping[6] != 0x5A) continue;
+            // Primary slot (i==0): an awake mouse replies in ~3ms; if a stationary LIGHTSPEED mouse is in
+            // RF sniff/sleep mode, the first ping wakes the radio and an immediate retry catches it cleanly!
+            bool pingOk = false;
+            if (i == 0) {
+                pingOk = CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, 220) && ping[2] == 0x00 && ping[6] == 0x5A;
+                if (!pingOk) {
+                    pingOk = CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, 360) && ping[2] == 0x00 && ping[6] == 0x5A;
+                }
+            } else {
+                pingOk = CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, 65) && ping[2] == 0x00 && ping[6] == 0x5A;
+            }
+            if (!pingOk) continue;
 
             const uint8_t dpiReq[2] = { 0x22, 0x01 };
             uint8_t dpiQ[20] = {};
@@ -105,10 +153,11 @@ UniqueHandle HidppClient::EnsureConnectedLocked() {
             _featureMap.clear();
             _featureMap[FEAT_ADJUSTABLE_DPI] = dpiQ[4];
             _cachedName = ReadDeviceNameLocked(h.Get(), idx);
-            return h;
+            _cachedHandle = std::move(h);
+            return _cachedHandle.Get();
         }
     }
-    return UniqueHandle{};
+    return nullptr;
 }
 
 uint8_t HidppClient::GetFeatureLocked(HANDLE h, uint16_t featureId) {
@@ -154,14 +203,14 @@ static int EstimatePercentFromVoltage(int mv) {
     return std::max(0, std::min(100, (mv - 3500) * 100 / (4186 - 3500)));
 }
 
-void HidppClient::ReadBatteryLocked(HANDLE h, MouseSnapshot& snap) {
+bool HidppClient::ReadBatteryLocked(HANDLE h, MouseSnapshot& snap) {
     uint8_t resp[20] = {};
     uint8_t fUnified = GetFeatureLocked(h, FEAT_UNIFIED_BATTERY);
     if (fUnified != 0 && CommandLocked(h, _cachedDevIdx, fUnified, 1, nullptr, 0, resp)) {
         snap.hasBattery = true;
         snap.batteryPercent = std::max(0, std::min(100, (int)resp[4]));
         snap.chargingState = (resp[6] <= 4) ? (ChargingState)resp[6] : ChargingState::Unknown;
-        return;
+        return true;
     }
 
     uint8_t fBat = GetFeatureLocked(h, FEAT_BATTERY_STATUS);
@@ -170,7 +219,7 @@ void HidppClient::ReadBatteryLocked(HANDLE h, MouseSnapshot& snap) {
         snap.batteryPercent = std::max(0, std::min(100, (int)resp[4]));
         snap.chargingState = (resp[6] == 1 || resp[6] == 2) ? ChargingState::Recharging
                            : (resp[6] == 3 ? ChargingState::Full : ChargingState::Discharging);
-        return;
+        return true;
     }
 
     uint8_t fVolt = GetFeatureLocked(h, FEAT_BATTERY_VOLTAGE);
@@ -179,7 +228,9 @@ void HidppClient::ReadBatteryLocked(HANDLE h, MouseSnapshot& snap) {
         snap.hasBattery = true;
         snap.batteryPercent = EstimatePercentFromVoltage(mv);
         snap.chargingState = ((resp[6] & 0x80) != 0) ? ChargingState::Recharging : ChargingState::Discharging;
+        return true;
     }
+    return false;
 }
 
 void HidppClient::ReadDpiLocked(HANDLE h, MouseSnapshot& snap) {
@@ -187,16 +238,24 @@ void HidppClient::ReadDpiLocked(HANDLE h, MouseSnapshot& snap) {
     if (fDpi == 0) return;
 
     uint8_t zero = 0x00;
-    uint8_t list[20] = {};
-    if (CommandLocked(h, _cachedDevIdx, fDpi, 1, &zero, 1, list)) {
-        int minDpi = (list[5] << 8) | list[6];
-        int stepRaw = (list[7] << 8) | list[8];
-        int maxDpi = (list[9] << 8) | list[10];
-        if (minDpi > 0 && (stepRaw & 0xE000) == 0xE000 && maxDpi >= minDpi) {
-            snap.minDpi = minDpi;
-            snap.dpiStep = stepRaw & 0x1FFF;
-            snap.maxDpi = maxDpi;
+    if (!_hasDpiRangeCache) {
+        uint8_t list[20] = {};
+        if (CommandLocked(h, _cachedDevIdx, fDpi, 1, &zero, 1, list)) {
+            int minDpi = (list[5] << 8) | list[6];
+            int stepRaw = (list[7] << 8) | list[8];
+            int maxDpi = (list[9] << 8) | list[10];
+            if (minDpi > 0 && (stepRaw & 0xE000) == 0xE000 && maxDpi >= minDpi) {
+                _cachedMinDpi = minDpi;
+                _cachedDpiStep = stepRaw & 0x1FFF;
+                _cachedMaxDpi = maxDpi;
+                _hasDpiRangeCache = true;
+            }
         }
+    }
+    if (_hasDpiRangeCache) {
+        snap.minDpi = _cachedMinDpi;
+        snap.dpiStep = _cachedDpiStep;
+        snap.maxDpi = _cachedMaxDpi;
     }
 
     uint8_t cur[20] = {};
@@ -211,14 +270,19 @@ void HidppClient::ReadReportRateLocked(HANDLE h, MouseSnapshot& snap) {
     uint8_t fRr = GetFeatureLocked(h, FEAT_REPORT_RATE);
     if (fRr == 0) return;
 
-    uint8_t list[20] = {};
-    if (CommandLocked(h, _cachedDevIdx, fRr, 0, nullptr, 0, list)) {
-        uint8_t mask = list[4];
-        if (mask & 0x80) snap.supportedReportRatesHz.push_back(125);
-        if (mask & 0x08) snap.supportedReportRatesHz.push_back(250);
-        if (mask & 0x02) snap.supportedReportRatesHz.push_back(500);
-        if (mask & 0x01) snap.supportedReportRatesHz.push_back(1000);
+    if (!_hasRatesCache) {
+        uint8_t list[20] = {};
+        if (CommandLocked(h, _cachedDevIdx, fRr, 0, nullptr, 0, list)) {
+            _cachedSupportedRates.clear();
+            uint8_t mask = list[4];
+            if (mask & 0x80) _cachedSupportedRates.push_back(125);
+            if (mask & 0x08) _cachedSupportedRates.push_back(250);
+            if (mask & 0x02) _cachedSupportedRates.push_back(500);
+            if (mask & 0x01) _cachedSupportedRates.push_back(1000);
+            _hasRatesCache = true;
+        }
     }
+    if (_hasRatesCache) snap.supportedReportRatesHz = _cachedSupportedRates;
 
     uint8_t cur[20] = {};
     if (CommandLocked(h, _cachedDevIdx, fRr, 1, nullptr, 0, cur) && cur[4] > 0) {
@@ -254,59 +318,109 @@ void HidppClient::ReadOnboardInfoLocked(HANDLE h, MouseSnapshot& snap) {
     uint8_t fOb = GetFeatureLocked(h, FEAT_ONBOARD_PROFILES);
     if (fOb == 0) return;
 
-    uint8_t desc[20] = {};
-    if (!CommandLocked(h, _cachedDevIdx, fOb, 0, nullptr, 0, desc)) return;
+    if (!_hasOnboardDescCache) {
+        uint8_t desc[20] = {};
+        if (!CommandLocked(h, _cachedDevIdx, fOb, 0, nullptr, 0, desc)) return;
+        _cachedObFmt = desc[5];
+        _cachedObCount = desc[7];
+        _cachedObSectorSize = (desc[11] << 8) | desc[12];
+        _hasOnboardDescCache = true;
+    }
 
     snap.hasOnboardProfiles = true;
-    snap.onboardProfileFormat = desc[5];
-    snap.onboardProfileCount = desc[7];
-    snap.onboardSectorSize = (desc[11] << 8) | desc[12];
+    snap.onboardProfileFormat = _cachedObFmt;
+    snap.onboardProfileCount = _cachedObCount;
+    snap.onboardSectorSize = _cachedObSectorSize;
 
     uint8_t r[20] = {};
-    if (CommandLocked(h, _cachedDevIdx, fOb, 2, nullptr, 0, r)) snap.isOnboardMode = (r[4] == 1);
-    if (CommandLocked(h, _cachedDevIdx, fOb, 4, nullptr, 0, r)) snap.currentProfileSlot = (r[4] << 8) | r[5];
-    if (CommandLocked(h, _cachedDevIdx, fOb, 11, nullptr, 0, r) && r[4] <= 4) snap.onboardCurrentDpiIndex = r[4];
+    if (CommandLocked(h, _cachedDevIdx, fOb, 2, nullptr, 0, r)) {
+        snap.isOnboardMode = (r[4] == 1);
+        _cachedOnboardMode = snap.isOnboardMode;
+        _hasOnboardModeCache = true;
+    }
 
-    if (snap.onboardProfileFormat == 0x04 && (snap.onboardSectorSize == 255 || snap.onboardSectorSize == 256)) {
-        std::vector<uint8_t> sec1;
-        if (ReadSectorLocked(h, fOb, 0x0001, snap.onboardSectorSize, sec1)) {
-            if (sec1[0] > 0) snap.onboardSlot1ReportRateHz = 1000 / sec1[0];
-            snap.onboardSlot1DefaultIndex = sec1[1];
+    // Slot-1 flash header (bytes 0..15) holds report rate, default index & all 5 DPIs:
+    // Reading just 1 packet (offset 0x0000, 16 bytes) instead of all 16 sector packets cuts RF latency 16x!
+    if (!_hasSlot1Cache && _cachedObFmt == 0x04 && (_cachedObSectorSize == 255 || _cachedObSectorSize == 256)) {
+        uint8_t hdrArgs[4] = { 0x00, 0x01, 0x00, 0x00 };
+        uint8_t hdr[20] = {};
+        if (CommandLocked(h, _cachedDevIdx, fOb, 5, hdrArgs, 4, hdr)) {
+            _cachedSlot1RateHz = (hdr[4] > 0) ? (1000 / hdr[4]) : 0;
+            _cachedSlot1DefaultIdx = hdr[5];
             for (int i = 0; i < 5; i++)
-                snap.onboardSlot1Dpis[i] = sec1[3 + i * 2] | (sec1[4 + i * 2] << 8);
-            snap.hasSlot1Data = true;
+                _cachedSlot1Dpis[i] = hdr[7 + i * 2] | (hdr[8 + i * 2] << 8);
+            _hasSlot1Cache = true;
         }
+    }
+    if (_hasSlot1Cache) {
+        snap.onboardSlot1ReportRateHz = _cachedSlot1RateHz;
+        snap.onboardSlot1DefaultIndex = _cachedSlot1DefaultIdx;
+        for (int i = 0; i < 5; i++) snap.onboardSlot1Dpis[i] = _cachedSlot1Dpis[i];
+        snap.hasSlot1Data = true;
     }
 }
 
 MouseSnapshot HidppClient::ReadSnapshot(bool forceRescan) {
     std::lock_guard<std::mutex> lk(_sync);
+    ScopedMouseBusLock busLock(2000);
     if (forceRescan) InvalidateConnectionLocked();
-    MouseSnapshot snap;
-    UniqueHandle h = EnsureConnectedLocked();
-    if (!h.Valid()) {
-        snap.connected = false;
-        snap.lastError = "鼠标休眠或未连接";
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        MouseSnapshot snap;
+        const bool wasCached = _cachedHandle.Valid();
+        HANDLE h = EnsureConnectedLocked();
+        if (!h) {
+            snap.connected = false;
+            snap.lastError = "鼠标休眠或未连接";
+            return snap;
+        }
+
+        snap.connected = true;
+        snap.deviceName = _cachedName.empty() ? "Logitech Mouse" : _cachedName;
+        snap.productId = _cachedPid;
+        snap.deviceIndex = _cachedDevIdx;
+        snap.isWired = (_cachedDevIdx == 0xFF);
+        snap.protocolVersion = _cachedProtoVer.empty() ? "2.0+" : _cachedProtoVer;
+
+        bool gotBat = ReadBatteryLocked(h, snap);
+        ReadDpiLocked(h, snap);
+        if (!gotBat && !snap.hasDpi && wasCached && attempt == 0) {
+            InvalidateConnectionLocked();
+            continue;
+        }
+        if (!gotBat && !snap.hasDpi) {
+            InvalidateConnectionLocked();
+            snap.connected = false;
+            snap.lastError = "鼠标休眠或未连接";
+            return snap;
+        }
+        ReadReportRateLocked(h, snap);
+        ReadOnboardInfoLocked(h, snap);
         return snap;
     }
 
-    snap.connected = true;
-    snap.deviceName = _cachedName.empty() ? "Logitech Mouse" : _cachedName;
-    snap.productId = _cachedPid;
-    snap.deviceIndex = _cachedDevIdx;
-    snap.isWired = (_cachedDevIdx == 0xFF);
-    snap.protocolVersion = _cachedProtoVer.empty() ? "2.0+" : _cachedProtoVer;
-
-    ReadBatteryLocked(h.Get(), snap);
-    ReadDpiLocked(h.Get(), snap);
-    ReadReportRateLocked(h.Get(), snap);
-    ReadOnboardInfoLocked(h.Get(), snap);
-    return snap;
+    MouseSnapshot offline;
+    offline.connected = false;
+    offline.lastError = "鼠标休眠或未连接";
+    return offline;
 }
 
 bool HidppClient::TrySetOnboardDpiIndexForValueLocked(HANDLE h, int dpi) {
     uint8_t fOb = GetFeatureLocked(h, FEAT_ONBOARD_PROFILES);
     if (fOb == 0) return false;
+
+    // Ultra-fast 1-packet path when onboard mode + Slot 1 DPIs are cached!
+    if (_hasOnboardModeCache && _hasOnboardDescCache && _cachedObFmt == 0x04 && _hasSlot1Cache) {
+        if (!_cachedOnboardMode) return false;
+        for (int i = 0; i < 5; i++) {
+            if (_cachedSlot1Dpis[i] == dpi) {
+                uint8_t idx = (uint8_t)i;
+                uint8_t resp[20] = {};
+                return CommandLocked(h, _cachedDevIdx, fOb, 12, &idx, 1, resp);
+            }
+        }
+        return false;
+    }
 
     uint8_t mode[20] = {};
     if (!CommandLocked(h, _cachedDevIdx, fOb, 2, nullptr, 0, mode) || mode[4] != 1) return false;
@@ -337,24 +451,33 @@ bool HidppClient::TrySetOnboardDpiIndexForValueLocked(HANDLE h, int dpi) {
 bool HidppClient::SetDpi(int dpi, std::string& error) {
     error.clear();
     std::lock_guard<std::mutex> lk(_sync);
-    UniqueHandle h = EnsureConnectedLocked();
-    if (!h.Valid()) { error = "鼠标未连接或正在休眠"; return false; }
-
+    ScopedMouseBusLock busLock(2500);
     dpi = std::max(100, std::min(25600, dpi));
-    if (TrySetOnboardDpiIndexForValueLocked(h.Get(), dpi))
-        return true;
 
-    uint8_t fDpi = GetFeatureLocked(h.Get(), FEAT_ADJUSTABLE_DPI);
-    if (fDpi == 0) { error = "当前设备不支持可调 DPI"; return false; }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool wasCached = _cachedHandle.Valid();
+        HANDLE h = EnsureConnectedLocked();
+        if (!h) { error = "鼠标未连接或正在休眠"; return false; }
 
-    uint8_t args[3] = { 0x00, (uint8_t)((dpi >> 8) & 0xFF), (uint8_t)(dpi & 0xFF) };
-    uint8_t resp[20] = {};
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fDpi, 3, args, 3, resp)) {
+        if (TrySetOnboardDpiIndexForValueLocked(h, dpi))
+            return true;
+
+        uint8_t fDpi = GetFeatureLocked(h, FEAT_ADJUSTABLE_DPI);
+        if (fDpi == 0) {
+            if (wasCached && attempt == 0) { InvalidateConnectionLocked(); continue; }
+            error = "当前设备不支持可调 DPI";
+            return false;
+        }
+
+        uint8_t args[3] = { 0x00, (uint8_t)((dpi >> 8) & 0xFF), (uint8_t)(dpi & 0xFF) };
+        uint8_t resp[20] = {};
+        if (CommandLocked(h, _cachedDevIdx, fDpi, 3, args, 3, resp)) return true;
+
         InvalidateConnectionLocked();
-        error = "写入 DPI 超时或无响应";
-        return false;
+        if (!wasCached) break;
     }
-    return true;
+    error = "写入 DPI 超时或无响应";
+    return false;
 }
 
 bool HidppClient::SetReportRateHz(int hz, std::string& error) {
@@ -369,52 +492,73 @@ bool HidppClient::SetReportRateHz(int hz, std::string& error) {
     }
 
     std::lock_guard<std::mutex> lk(_sync);
-    UniqueHandle h = EnsureConnectedLocked();
-    if (!h.Valid()) { error = "鼠标未连接或正在休眠"; return false; }
+    ScopedMouseBusLock busLock(2500);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool wasCached = _cachedHandle.Valid();
+        HANDLE h = EnsureConnectedLocked();
+        if (!h) { error = "鼠标未连接或正在休眠"; return false; }
 
-    uint8_t fRr = GetFeatureLocked(h.Get(), FEAT_REPORT_RATE);
-    if (fRr == 0) { error = "当前设备不支持回报率设置"; return false; }
+        uint8_t fRr = GetFeatureLocked(h, FEAT_REPORT_RATE);
+        if (fRr == 0) {
+            if (wasCached && attempt == 0) { InvalidateConnectionLocked(); continue; }
+            error = "当前设备不支持回报率设置";
+            return false;
+        }
 
-    uint8_t resp[20] = {};
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fRr, 2, &intervalMs, 1, resp)) {
+        uint8_t resp[20] = {};
+        if (CommandLocked(h, _cachedDevIdx, fRr, 2, &intervalMs, 1, resp)) return true;
+
         InvalidateConnectionLocked();
-        error = "写入回报率失败或超时";
-        return false;
+        if (!wasCached) break;
     }
-    return true;
+    error = "写入回报率失败或超时";
+    return false;
 }
 
 bool HidppClient::SetOnboardMode(bool onboard, std::string& error) {
     error.clear();
     std::lock_guard<std::mutex> lk(_sync);
-    UniqueHandle h = EnsureConnectedLocked();
-    if (!h.Valid()) { error = "鼠标未连接或正在休眠"; return false; }
+    ScopedMouseBusLock busLock(2500);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool wasCached = _cachedHandle.Valid();
+        HANDLE h = EnsureConnectedLocked();
+        if (!h) { error = "鼠标未连接或正在休眠"; return false; }
 
-    uint8_t fOb = GetFeatureLocked(h.Get(), FEAT_ONBOARD_PROFILES);
-    if (fOb == 0) { error = "当前设备不支持板载配置"; return false; }
+        uint8_t fOb = GetFeatureLocked(h, FEAT_ONBOARD_PROFILES);
+        if (fOb == 0) {
+            if (wasCached && attempt == 0) { InvalidateConnectionLocked(); continue; }
+            error = "当前设备不支持板载配置";
+            return false;
+        }
 
-    uint8_t mode = onboard ? 1 : 2;
-    uint8_t resp[20] = {};
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fOb, 1, &mode, 1, resp)) {
-        error = "切换板载/主机模式失败";
-        return false;
+        uint8_t mode = onboard ? 1 : 2;
+        uint8_t resp[20] = {};
+        if (CommandLocked(h, _cachedDevIdx, fOb, 1, &mode, 1, resp)) {
+            _cachedOnboardMode = onboard;
+            _hasOnboardModeCache = true;
+            return true;
+        }
+        InvalidateConnectionLocked();
+        if (!wasCached) break;
     }
-    return true;
+    error = "切换板载/主机模式失败";
+    return false;
 }
 
 bool HidppClient::SetCurrentOnboardSlot(int slot, std::string& error) {
     error.clear();
     if (slot < 1 || slot > 5) { error = "槽位必须在 1–5 之间"; return false; }
     std::lock_guard<std::mutex> lk(_sync);
-    UniqueHandle h = EnsureConnectedLocked();
-    if (!h.Valid()) { error = "鼠标未连接或正在休眠"; return false; }
+    ScopedMouseBusLock busLock(2500);
+    HANDLE h = EnsureConnectedLocked();
+    if (!h) { error = "鼠标未连接或正在休眠"; return false; }
 
-    uint8_t fOb = GetFeatureLocked(h.Get(), FEAT_ONBOARD_PROFILES);
+    uint8_t fOb = GetFeatureLocked(h, FEAT_ONBOARD_PROFILES);
     if (fOb == 0) { error = "当前设备不支持板载配置"; return false; }
 
     uint8_t args[2] = { 0x00, (uint8_t)slot };
     uint8_t resp[20] = {};
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fOb, 3, args, 2, resp)) {
+    if (!CommandLocked(h, _cachedDevIdx, fOb, 3, args, 2, resp)) {
         error = "切换板载槽位失败";
         return false;
     }
@@ -438,14 +582,15 @@ bool HidppClient::WriteOnboardSlot1(const int dpiLevels[5], int defaultDpiIndex,
     }
 
     std::lock_guard<std::mutex> lk(_sync);
-    UniqueHandle h = EnsureConnectedLocked();
-    if (!h.Valid()) { error = "鼠标未连接或正在休眠"; return false; }
+    ScopedMouseBusLock busLock(5000);
+    HANDLE h = EnsureConnectedLocked();
+    if (!h) { error = "鼠标未连接或正在休眠"; return false; }
 
-    uint8_t fOb = GetFeatureLocked(h.Get(), FEAT_ONBOARD_PROFILES);
+    uint8_t fOb = GetFeatureLocked(h, FEAT_ONBOARD_PROFILES);
     if (fOb == 0) { error = "当前设备不支持板载配置"; return false; }
 
     uint8_t desc[20] = {};
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fOb, 0, nullptr, 0, desc)) {
+    if (!CommandLocked(h, _cachedDevIdx, fOb, 0, nullptr, 0, desc)) {
         error = "无法读取板载描述符";
         return false;
     }
@@ -457,7 +602,7 @@ bool HidppClient::WriteOnboardSlot1(const int dpiLevels[5], int defaultDpiIndex,
     }
 
     std::vector<uint8_t> sector;
-    if (!ReadSectorLocked(h.Get(), fOb, 0x0001, sectorSize, sector)) {
+    if (!ReadSectorLocked(h, fOb, 0x0001, sectorSize, sector)) {
         error = "读取现有板载扇区 1 失败";
         return false;
     }
@@ -485,7 +630,7 @@ bool HidppClient::WriteOnboardSlot1(const int dpiLevels[5], int defaultDpiIndex,
 
     uint8_t startArgs[6] = { 0x00, 0x01, 0x00, 0x00, (uint8_t)((sectorSize >> 8) & 0xFF), (uint8_t)(sectorSize & 0xFF) };
     uint8_t resp[20] = {};
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fOb, 6, startArgs, 6, resp)) {
+    if (!CommandLocked(h, _cachedDevIdx, fOb, 6, startArgs, 6, resp, 500)) {
         error = "板载写入初始化 (fn6) 失败";
         return false;
     }
@@ -494,29 +639,40 @@ bool HidppClient::WriteOnboardSlot1(const int dpiLevels[5], int defaultDpiIndex,
         uint8_t chunk[16] = {};
         int take = std::min(16, sectorSize - off);
         std::memcpy(chunk, sector.data() + off, (size_t)take);
-        if (!CommandLocked(h.Get(), _cachedDevIdx, fOb, 7, chunk, 16, resp)) {
+        if (!CommandLocked(h, _cachedDevIdx, fOb, 7, chunk, 16, resp, 500)) {
             error = "板载数据块写入失败";
             return false;
         }
     }
 
-    if (!CommandLocked(h.Get(), _cachedDevIdx, fOb, 8, nullptr, 0, resp)) {
+    if (!CommandLocked(h, _cachedDevIdx, fOb, 8, nullptr, 0, resp, 500)) {
         error = "板载写入提交校验 (fn8) 失败";
         return false;
     }
 
     std::vector<uint8_t> verify;
-    if (!ReadSectorLocked(h.Get(), fOb, 0x0001, sectorSize, verify) || verify != sector) {
+    if (!ReadSectorLocked(h, fOb, 0x0001, sectorSize, verify) || verify != sector) {
         error = "写入后回读校验不一致";
         return false;
     }
 
+    // Update Slot 1 cache immediately after verified flash write
+    _cachedSlot1RateHz = reportRateHz;
+    _cachedSlot1DefaultIdx = defaultDpiIndex;
+    for (int i = 0; i < 5; i++) {
+        int d = std::max(100, std::min(25600, dpiLevels[i]));
+        _cachedSlot1Dpis[i] = ((d + 25) / 50) * 50;
+    }
+    _hasSlot1Cache = true;
+
     if (enableOnboardMode) {
         uint8_t mHost = 2, mOb = 1, slotArgs[2] = { 0x00, 0x01 }, defIdx = (uint8_t)defaultDpiIndex;
-        CommandLocked(h.Get(), _cachedDevIdx, fOb, 1, &mHost, 1, resp);
-        CommandLocked(h.Get(), _cachedDevIdx, fOb, 1, &mOb, 1, resp);
-        CommandLocked(h.Get(), _cachedDevIdx, fOb, 3, slotArgs, 2, resp);
-        CommandLocked(h.Get(), _cachedDevIdx, fOb, 12, &defIdx, 1, resp);
+        CommandLocked(h, _cachedDevIdx, fOb, 1, &mHost, 1, resp);
+        CommandLocked(h, _cachedDevIdx, fOb, 1, &mOb, 1, resp);
+        CommandLocked(h, _cachedDevIdx, fOb, 3, slotArgs, 2, resp);
+        CommandLocked(h, _cachedDevIdx, fOb, 12, &defIdx, 1, resp);
+        _cachedOnboardMode = true;
+        _hasOnboardModeCache = true;
     }
     return true;
 }

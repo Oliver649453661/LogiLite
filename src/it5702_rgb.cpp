@@ -19,22 +19,25 @@ static void WriteU16LE(uint8_t* p, uint16_t v) {
 }
 
 void It5702RgbController::InvalidateCacheLocked() {
+    _cachedHandle.Reset();
     _cachedPath.clear();
     _cachedPid = 0;
     _identityVerified = false;
+    _hasLastApplied = false;
 }
 
 bool It5702RgbController::SetFeatureRetry(HANDLE h, const uint8_t pkt[64]) {
     if (hid::SetFeature(h, pkt, 64)) return true;
-    Sleep(12);
+    Sleep(10);
     return hid::SetFeature(h, pkt, 64);
 }
 
-bool It5702RgbController::EnsureDevicePathLocked(std::string& err) {
+HANDLE It5702RgbController::EnsureHandleLocked(std::string& err) {
     err.clear();
+    if (_cachedHandle.Valid() && !_cachedPath.empty()) return _cachedHandle.Get();
     if (!_cachedPath.empty()) {
         UniqueHandle h = hid::OpenSync(_cachedPath);
-        if (h.Valid()) return true;
+        if (h.Valid()) { _cachedHandle = std::move(h); return _cachedHandle.Get(); }
         InvalidateCacheLocked();
     }
 
@@ -44,14 +47,17 @@ bool It5702RgbController::EnsureDevicePathLocked(std::string& err) {
             d.usagePage == kTargetUsagePage &&
             d.usage == kTargetUsage &&
             d.featureReportLength == kReportLen) {
+            UniqueHandle h = hid::OpenSync(d.path);
+            if (!h.Valid()) continue;
             _cachedPath = d.path;
             _cachedPid = d.productId;
             _identityVerified = false;
-            return true;
+            _cachedHandle = std::move(h);
+            return _cachedHandle.Get();
         }
     }
     err = "未检测到技嘉主板 IT5701/IT5702 HID 控制器";
-    return false;
+    return nullptr;
 }
 
 bool It5702RgbController::QueryFirmwareLocked(HANDLE h, uint8_t resp[64], std::string& err) {
@@ -88,21 +94,16 @@ bool It5702RgbController::QueryFirmwareLocked(HANDLE h, uint8_t resp[64], std::s
 It5702Info It5702RgbController::Probe() {
     It5702Info info;
     std::lock_guard<std::mutex> lk(_ioLock);
+    _hasLastApplied = false;
     std::string err;
-    if (!EnsureDevicePathLocked(err)) {
+    HANDLE h = EnsureHandleLocked(err);
+    if (!h) {
         info.error = err;
         return info;
     }
 
-    UniqueHandle h = hid::OpenSync(_cachedPath);
-    if (!h.Valid()) {
-        InvalidateCacheLocked();
-        info.error = "无法打开 IT5701 HID 句柄";
-        return info;
-    }
-
     uint8_t resp[64] = {};
-    if (!QueryFirmwareLocked(h.Get(), resp, err)) {
+    if (!QueryFirmwareLocked(h, resp, err)) {
         InvalidateCacheLocked();
         info.connected = false;
         info.error = err;
@@ -166,7 +167,6 @@ bool It5702RgbController::SetAllZones(RgbEffectMode mode, uint8_t r, uint8_t g, 
     flashSaved = false;
     err.clear();
     std::lock_guard<std::mutex> lk(_ioLock);
-    if (!EnsureDevicePathLocked(err)) return false;
 
     int bri = std::max(0, std::min(100, brightnessPct));
     int spd = std::max(1, std::min(6, speedLevel));
@@ -178,16 +178,18 @@ bool It5702RgbController::SetAllZones(RgbEffectMode mode, uint8_t r, uint8_t g, 
     uint16_t t0, t1, t2;
     ComputeTimings(mode, spd, t0, t1, t2);
 
-    UniqueHandle h = hid::OpenSync(_cachedPath);
-    if (!h.Valid()) {
-        InvalidateCacheLocked();
-        err = "无法打开 IT5701 HID 句柄";
-        return false;
+    if (!saveToFlash && _hasLastApplied && _cachedHandle.Valid() &&
+        _lastHwMode == hwMode && _lastBri == effBri && _lastColor == dwColor0 &&
+        _lastT0 == t0 && _lastT1 == t1 && _lastT2 == t2) {
+        return true; // identical state already applied — zero USB HID traffic!
     }
+
+    HANDLE h = EnsureHandleLocked(err);
+    if (!h) return false;
 
     if (!_identityVerified) {
         uint8_t probeResp[64] = {};
-        if (!QueryFirmwareLocked(h.Get(), probeResp, err)) {
+        if (!QueryFirmwareLocked(h, probeResp, err)) {
             InvalidateCacheLocked();
             return false;
         }
@@ -212,7 +214,7 @@ bool It5702RgbController::SetAllZones(RgbEffectMode mode, uint8_t r, uint8_t g, 
         pkt[30] = (hwMode == (uint8_t)RgbEffectMode::ColorCycle) ? 7 : 0;
         pkt[31] = (hwMode == (uint8_t)RgbEffectMode::DoubleFlash) ? 2 : 1;
 
-        if (!SetFeatureRetry(h.Get(), pkt)) {
+        if (!SetFeatureRetry(h, pkt)) {
             InvalidateCacheLocked();
             err = "写入主板灯区失败";
             return false;
@@ -224,17 +226,25 @@ bool It5702RgbController::SetAllZones(RgbEffectMode mode, uint8_t r, uint8_t g, 
     apply[1] = 0x28;
     apply[2] = 0xFF;
     apply[3] = 0x00;
-    if (!SetFeatureRetry(h.Get(), apply)) {
+    if (!SetFeatureRetry(h, apply)) {
         InvalidateCacheLocked();
         err = "IT5701 Apply(0x28) 失败";
         return false;
     }
 
+    _hasLastApplied = true;
+    _lastHwMode = hwMode;
+    _lastBri = effBri;
+    _lastColor = dwColor0;
+    _lastT0 = t0;
+    _lastT1 = t1;
+    _lastT2 = t2;
+
     if (saveToFlash) {
         uint8_t save[64] = {};
         save[0] = kReportId;
         save[1] = 0x5E;
-        if (!SetFeatureRetry(h.Get(), save)) {
+        if (!SetFeatureRetry(h, save)) {
             err = "灯效已应用，但写入主板闪存 Save(0x5E) 失败";
             return false;
         }

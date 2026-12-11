@@ -65,19 +65,24 @@ bool RamRgbController::TryIdentifyVerifiedV2(uint8_t bus, uint8_t addr7, std::st
     ledCount = 8;
     usedReadCmd = 0x81;
 
+    // Acquire SMBus lock once per slot; if byte 0 NACKs on SMBWriteWord, slot is empty (skip 0x80 retry!)
+    BusLockGuard smbus;
+    std::string lockErr;
+    if (!_wmi.AcquireSmbusLock(smbus, 1500, lockErr)) return false;
+
     const uint8_t readCmds[2] = { 0x81, 0x80 };
     for (uint8_t rcmd : readCmds) {
         uint8_t raw[16] = {};
+        std::string ignored;
+        if (!_wmi.SmbWriteWordOk(bus, addr7, 0x00, SwapBytes(REG_DEVICE_NAME), ignored)) {
+            return false; // address NACKed — no ENE device at this slot!
+        }
+        if (!_wmi.SmbReadByteOk(bus, addr7, rcmd, raw[0], ignored)) continue;
         bool ok = true;
-        {
-            BusLockGuard smbus;
-            std::string lockErr;
-            if (!_wmi.AcquireSmbusLock(smbus, 1500, lockErr)) return false;
-            for (int i = 0; i < 16; i++) {
-                if (!GsaEneReadRegLocked(bus, addr7, (uint16_t)(REG_DEVICE_NAME + i), rcmd, raw[i])) {
-                    ok = false;
-                    break;
-                }
+        for (int i = 1; i < 16; i++) {
+            if (!GsaEneReadRegLocked(bus, addr7, (uint16_t)(REG_DEVICE_NAME + i), rcmd, raw[i])) {
+                ok = false;
+                break;
             }
         }
         if (!ok) continue;
@@ -94,11 +99,8 @@ bool RamRgbController::TryIdentifyVerifiedV2(uint8_t bus, uint8_t addr7, std::st
         if (IsVerifiedV2Signature(s)) {
             chipName = s;
             usedReadCmd = rcmd;
-            BusLockGuard smbus;
-            std::string lockErr;
             uint8_t cfg = 0;
-            if (_wmi.AcquireSmbusLock(smbus, 1500, lockErr) &&
-                GsaEneReadRegLocked(bus, addr7, REG_LED_COUNT, rcmd, cfg) &&
+            if (GsaEneReadRegLocked(bus, addr7, REG_LED_COUNT, rcmd, cfg) &&
                 cfg >= 1 && cfg <= kMaxVerifiedV2Leds) {
                 ledCount = cfg;
             }
@@ -143,6 +145,7 @@ RamRgbSnapshot RamRgbController::Probe(bool forceRescan) {
     if (!_scanned || forceRescan) {
         _cachedDimms = ScanEneDimmsLocked();
         _scanned = true;
+        if (forceRescan) _hasLastApplied = false;
     }
 
     snap.dimms = _cachedDimms;
@@ -169,7 +172,8 @@ bool RamRgbController::ApplySingleDimm(const RamDimmDevice& d, uint8_t eneEffect
                                        uint8_t sr, uint8_t sg, uint8_t sb, std::string& failStage) {
     failStage.clear();
     int leds = std::max(1, std::min(kMaxVerifiedV2Leds, d.ledCount));
-    std::vector<uint8_t> colorBuf((size_t)(leds * 3));
+    uint8_t colorBuf[kMaxVerifiedV2Leds * 3];
+    const size_t colorLen = (size_t)(leds * 3);
     for (int i = 0; i < leds; i++) {
         // Verified ENE DRAM wire color order: R, B, G
         colorBuf[(size_t)(i * 3 + 0)] = sr;
@@ -181,14 +185,16 @@ bool RamRgbController::ApplySingleDimm(const RamDimmDevice& d, uint8_t eneEffect
     std::string err;
     if (!_wmi.AcquireSmbusLock(smbus, 2500, err)) { failStage = "Lock:" + err; return false; }
 
-    if (!GsaEneWriteRegLocked(d, REG_MODE, 0x00, err)) { failStage = "Mode"; return false; }
-    if (!GsaEneWriteRegLocked(d, REG_EFFECT, eneEffect, err)) { failStage = "Effect"; return false; }
-    if (!GsaEneWriteRegLocked(d, REG_SPEED, eneSpeed, err)) { failStage = "Speed"; return false; }
-    if (!GsaEneWriteRegLocked(d, REG_DIRECTION, 0x00, err)) { failStage = "Dir"; return false; }
-    if (!GsaEneWriteChunkedLocked(d, REG_COLORS_EFFECT_V2, colorBuf.data(), colorBuf.size(), err)) { failStage = "EffColors"; return false; }
+    if (!_hasLastApplied || _lastEffect != eneEffect || _lastSpeed != eneSpeed) {
+        if (!GsaEneWriteRegLocked(d, REG_MODE, 0x00, err)) { failStage = "Mode"; return false; }
+        if (!GsaEneWriteRegLocked(d, REG_EFFECT, eneEffect, err)) { failStage = "Effect"; return false; }
+        if (!GsaEneWriteRegLocked(d, REG_SPEED, eneSpeed, err)) { failStage = "Speed"; return false; }
+        if (!GsaEneWriteRegLocked(d, REG_DIRECTION, 0x00, err)) { failStage = "Dir"; return false; }
+    }
+    if (!GsaEneWriteChunkedLocked(d, REG_COLORS_EFFECT_V2, colorBuf, colorLen, err)) { failStage = "EffColors"; return false; }
 
     if (eneEffect == 0x00 || eneEffect == 0x01) {
-        if (!GsaEneWriteChunkedLocked(d, REG_COLORS_DIRECT_V2, colorBuf.data(), colorBuf.size(), err)) { failStage = "DirColors"; return false; }
+        if (!GsaEneWriteChunkedLocked(d, REG_COLORS_DIRECT_V2, colorBuf, colorLen, err)) { failStage = "DirColors"; return false; }
     }
 
     if (!GsaEneWriteRegLocked(d, REG_APPLY_V2, 0x01, err)) { failStage = "Apply"; return false; }
@@ -230,18 +236,31 @@ bool RamRgbController::ApplyAllDimms(const std::string& modeName, uint8_t r, uin
     uint8_t sg = isOff ? 0 : (uint8_t)std::lround(g * bri / 100.0);
     uint8_t sb = isOff ? 0 : (uint8_t)std::lround(b * bri / 100.0);
 
+    if (_hasLastApplied && _lastEffect == eneEffect && _lastSpeed == eneSpeed &&
+        _lastR == sr && _lastG == sg && _lastB == sb) {
+        return true; // identical RAM lighting state — zero SMBus traffic!
+    }
+
     std::string failures;
-    for (const auto& d : _cachedDimms) {
+    for (size_t di = 0; di < _cachedDimms.size(); ++di) {
+        const auto& d = _cachedDimms[di];
         std::string stage;
         if (!ApplySingleDimm(d, eneEffect, eneSpeed, sr, sg, sb, stage)) {
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%s0x%02X:%s", failures.empty() ? "" : ", ", d.addr7, stage.c_str());
             failures += buf;
         }
-        Sleep(5);
+        if (di + 1 < _cachedDimms.size()) Sleep(2);
     }
 
-    if (failures.empty()) return true;
+    if (failures.empty()) {
+        _hasLastApplied = true;
+        _lastEffect = eneEffect;
+        _lastSpeed = eneSpeed;
+        _lastR = sr; _lastG = sg; _lastB = sb;
+        return true;
+    }
+    _hasLastApplied = false;
     err = "内存写失败 (" + failures + ")";
     return false;
 }

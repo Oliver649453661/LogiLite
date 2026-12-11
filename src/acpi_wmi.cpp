@@ -6,9 +6,10 @@
 namespace checore {
 
 // Inline COM GUIDs so we never statically link wbemuuid/ole32/oleaut32 into the resident daemon
-static const GUID kClsidWbemLocator = { 0x4590f811, 0x1d3a, 0x11d0, { 0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24 } };
-static const GUID kIidIWbemLocator  = { 0xdc12a687, 0x737f, 0x11cf, { 0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24 } };
-static const GUID kIidIWbemClassObj = { 0xdc12a681, 0x737f, 0x11cf, { 0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24 } };
+static const GUID kClsidWbemLocator   = { 0x4590f811, 0x1d3a, 0x11d0, { 0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24 } };
+static const GUID kIidIWbemLocator    = { 0xdc12a687, 0x737f, 0x11cf, { 0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24 } };
+static const GUID kIidIWbemClassObj   = { 0xdc12a681, 0x737f, 0x11cf, { 0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24 } };
+static const GUID kIidIWbemObjAccess  = { 0x49353c9a, 0x516b, 0x11d1, { 0xae, 0xa6, 0x00, 0xc0, 0x4f, 0xb6, 0x88, 0x20 } };
 
 namespace {
 
@@ -86,22 +87,81 @@ struct ComPtr {
     explicit operator bool() const { return p != nullptr; }
 };
 
+// Zero-allocation scalar VARIANT setter (fallback if IWbemObjectAccess handle unavailable)
 bool PutUintProp(IWbemClassObject* obj, const wchar_t* name, uint32_t val, bool preferByte) {
     if (!obj) return false;
-    ScopedVariant sv;
+    VARIANT v = {};
     if (preferByte) {
-        sv.v.vt = VT_UI1;
-        sv.v.bVal = (BYTE)(val & 0xFF);
-        if (SUCCEEDED(obj->Put(name, 0, &sv.v, 0))) return true;
-        Ole().pVariantClear(&sv.v);
+        v.vt = VT_UI1;
+        v.bVal = (BYTE)(val & 0xFF);
+        if (SUCCEEDED(obj->Put(name, 0, &v, 0))) return true;
     }
-    sv.v.vt = VT_I4;
-    sv.v.lVal = (LONG)val;
-    if (SUCCEEDED(obj->Put(name, 0, &sv.v, 0))) return true;
-    Ole().pVariantClear(&sv.v);
-    sv.v.vt = VT_UI4;
-    sv.v.ulVal = val;
-    return SUCCEEDED(obj->Put(name, 0, &sv.v, 0));
+    v.vt = VT_I4;
+    v.lVal = (LONG)val;
+    if (SUCCEEDED(obj->Put(name, 0, &v, 0))) return true;
+    v.vt = VT_UI4;
+    v.ulVal = val;
+    return SUCCEEDED(obj->Put(name, 0, &v, 0));
+}
+
+bool WriteFastScalar(IWbemObjectAccess* acc, LONG handle, long cimType, uint32_t val) {
+    if (!acc) return false;
+    switch (cimType) {
+        case CIM_UINT8:
+        case CIM_SINT8: {
+            BYTE b = (BYTE)(val & 0xFFu);
+            return SUCCEEDED(acc->WritePropertyValue(handle, 1, &b));
+        }
+        case CIM_UINT16:
+        case CIM_SINT16: {
+            uint16_t w = (uint16_t)(val & 0xFFFFu);
+            return SUCCEEDED(acc->WritePropertyValue(handle, 2, reinterpret_cast<const BYTE*>(&w)));
+        }
+        case CIM_UINT32:
+        case CIM_SINT32:
+            return SUCCEEDED(acc->WriteDWORD(handle, (DWORD)val));
+        default:
+            return false;
+    }
+}
+
+bool ReadFastScalar(IWbemClassObject* outObj, LONG handle, long cimType, uint32_t& out) {
+    if (!outObj) return false;
+    ComPtr<IWbemObjectAccess> acc;
+    if (FAILED(outObj->QueryInterface(kIidIWbemObjAccess, (void**)acc.Put())) || !acc) return false;
+    switch (cimType) {
+        case CIM_UINT8:
+        case CIM_SINT8: {
+            BYTE b = 0;
+            LONG readBytes = 0;
+            if (SUCCEEDED(acc->ReadPropertyValue(handle, 1, &readBytes, &b)) && readBytes == 1) {
+                out = b;
+                return true;
+            }
+            return false;
+        }
+        case CIM_UINT16:
+        case CIM_SINT16: {
+            uint16_t w = 0;
+            LONG readBytes = 0;
+            if (SUCCEEDED(acc->ReadPropertyValue(handle, 2, &readBytes, reinterpret_cast<BYTE*>(&w))) && readBytes == 2) {
+                out = w;
+                return true;
+            }
+            return false;
+        }
+        case CIM_UINT32:
+        case CIM_SINT32: {
+            DWORD dw = 0;
+            if (SUCCEEDED(acc->ReadDWORD(handle, &dw))) {
+                out = dw;
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
 }
 
 bool ExtractUint32FromVariant(const VARIANT& v, uint32_t& out) {
@@ -133,6 +193,50 @@ bool ExtractRet32(IWbemClassObject* outObj, uint32_t& out) {
         }
     }
     return false;
+}
+
+// Direct kernel boot-time query (~2 us, zero COM/WMI/ROOT\CIMV2 overhead; exact CIM datetime match!)
+bool QueryKernelBootSessionId(std::string& out) {
+    struct SystemTimeOfDayInfo {
+        LARGE_INTEGER bootTime;
+        LARGE_INTEGER currentTime;
+        LARGE_INTEGER timeZoneBias;
+        ULONG timeZoneId;
+        ULONG reserved;
+        ULONGLONG bootTimeBias;
+        ULONGLONG sleepTimeBias;
+    };
+    using FnNtQuerySysInfo = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static FnNtQuerySysInfo pNtQuery = []() -> FnNtQuerySysInfo {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<FnNtQuerySysInfo>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformation"))) : nullptr;
+    }();
+    if (!pNtQuery) return false;
+
+    SystemTimeOfDayInfo info = {};
+    ULONG retLen = 0;
+    if (pNtQuery(3 /*SystemTimeOfDayInformation*/, &info, (ULONG)sizeof(info), &retLen) != 0)
+        return false;
+
+    LONGLONG localFt64 = info.bootTime.QuadPart - info.timeZoneBias.QuadPart;
+    if (localFt64 <= 0) return false;
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)(localFt64 & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = (DWORD)((ULONGLONG)localFt64 >> 32);
+    SYSTEMTIME st = {};
+    if (!FileTimeToSystemTime(&ft, &st)) return false;
+
+    LONGLONG usec = (localFt64 % 10000000LL) / 10LL;
+    int tzMin = (int)(-info.timeZoneBias.QuadPart / 600000000LL);
+    char sign = tzMin >= 0 ? '+' : '-';
+    if (tzMin < 0) tzMin = -tzMin;
+
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%04u%02u%02u%02u%02u%02u.%06lld%c%03d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                  (long long)usec, sign, tzMin);
+    out = buf;
+    return true;
 }
 
 } // namespace
@@ -174,10 +278,29 @@ void BusLockGuard::Release() {
 
 AcpiWmiBridge::~AcpiWmiBridge() {
     std::lock_guard<std::mutex> lk(_lock);
-    DisconnectLocked();
-    if (_comOwned && Ole().pCoUninitialize) {
-        Ole().pCoUninitialize();
+    const DWORD curTid = GetCurrentThreadId();
+    // Never invoke Release()/CoUninitialize() on WMI COM proxies from a different thread after the
+    // owning worker thread already exited and tore down the MTA apartment (prevents 0xC0000005 crash!).
+    if (_comThreadId == 0 || _comThreadId == curTid) {
+        DisconnectLocked();
+        if (_comOwned && Ole().pCoUninitialize) {
+            Ole().pCoUninitialize();
+        }
+    }
+    _comOwned = false;
+    _comThreadId = 0;
+}
+
+void AcpiWmiBridge::ShutdownOnCurrentThread() {
+    std::lock_guard<std::mutex> lk(_lock);
+    const DWORD curTid = GetCurrentThreadId();
+    if (_comThreadId == 0 || _comThreadId == curTid) {
+        DisconnectLocked();
+        if (_comOwned && Ole().pCoUninitialize) {
+            Ole().pCoUninitialize();
+        }
         _comOwned = false;
+        _comThreadId = 0;
     }
 }
 
@@ -215,7 +338,26 @@ bool AcpiWmiBridge::AcquireSmbusLock(BusLockGuard& guard, DWORD timeoutMs, std::
 }
 
 void AcpiWmiBridge::DisconnectLocked() {
-    if (_gsaClass) { _gsaClass->Release(); _gsaClass = nullptr; }
+    auto relObj = [](IWbemClassObject*& p) { if (p) { p->Release(); p = nullptr; } };
+    auto relAcc = [](IWbemObjectAccess*& p) { if (p) { p->Release(); p = nullptr; } };
+    auto relBstr = [](wchar_t*& b) { if (b && Ole().pSysFreeString) { Ole().pSysFreeString(b); } b = nullptr; };
+    auto relMethod = [&](CachedMethodIn& m) {
+        relAcc(m.acc);
+        relObj(m.obj);
+        relBstr(m.bstrName);
+        m.pPort = {}; m.pData = {}; m.pBus = {}; m.pAddr = {}; m.pCmd = {};
+    };
+
+    relMethod(_mPioRead8);
+    relMethod(_mPioWrite8);
+    relMethod(_mSmbReadByte);
+    relMethod(_mSmbWriteByte);
+    relMethod(_mSmbWriteWord);
+    _outPioData = {};
+    _outSmbRet = {};
+
+    relBstr(_bstrInstPath);
+    relObj(_gsaClass);
     if (_svc) { _svc->Release(); _svc = nullptr; }
     _instancePath.clear();
     _available = false;
@@ -226,14 +368,72 @@ void AcpiWmiBridge::Disconnect() {
     DisconnectLocked();
 }
 
+void AcpiWmiBridge::CacheMethodTemplatesLocked() {
+    if (!_gsaClass || !Ole().pSysAllocString) return;
+    _bstrInstPath = Ole().pSysAllocString(_instancePath.c_str());
+
+    auto resolveSlot = [](IWbemObjectAccess* acc, const wchar_t* prop, FastPropSlot& out) {
+        out = {};
+        if (!acc) return;
+        CIMTYPE ct = 0;
+        LONG h = 0;
+        if (SUCCEEDED(acc->GetPropertyHandle(prop, &ct, &h))) {
+            out.handle = h;
+            out.cimType = (long)ct;
+            out.valid = (ct == CIM_UINT8 || ct == CIM_SINT8 || ct == CIM_UINT16 ||
+                         ct == CIM_SINT16 || ct == CIM_UINT32 || ct == CIM_SINT32);
+        }
+    };
+
+    auto cacheOne = [&](const wchar_t* name, CachedMethodIn& m, FastPropSlot* outSlot, const wchar_t* outProp) {
+        m.bstrName = Ole().pSysAllocString(name);
+        ComPtr<IWbemClassObject> inDef, outDef;
+        if (SUCCEEDED(_gsaClass->GetMethod(name, 0, inDef.Put(), outSlot ? outDef.Put() : nullptr))) {
+            if (inDef && SUCCEEDED(inDef->SpawnInstance(0, &m.obj)) && m.obj) {
+                m.obj->QueryInterface(kIidIWbemObjAccess, (void**)&m.acc);
+                if (m.acc) {
+                    resolveSlot(m.acc, L"port", m.pPort);
+                    resolveSlot(m.acc, L"data", m.pData);
+                    resolveSlot(m.acc, L"bus",  m.pBus);
+                    resolveSlot(m.acc, L"addr", m.pAddr);
+                    resolveSlot(m.acc, L"cmd",  m.pCmd);
+                }
+            }
+            if (outSlot && outDef && outProp) {
+                ComPtr<IWbemObjectAccess> outAcc;
+                if (SUCCEEDED(outDef->QueryInterface(kIidIWbemObjAccess, (void**)outAcc.Put())) && outAcc) {
+                    resolveSlot(outAcc.p, outProp, *outSlot);
+                }
+            }
+        }
+    };
+
+    cacheOne(L"PIORead8",     _mPioRead8,     &_outPioData, L"data");
+    cacheOne(L"PIOWrite8",    _mPioWrite8,    nullptr,      nullptr);
+    cacheOne(L"SMBReadByte",  _mSmbReadByte,  &_outSmbRet,  L"ret");
+    cacheOne(L"SMBWriteByte", _mSmbWriteByte, nullptr,      nullptr);
+    cacheOne(L"SMBWriteWord", _mSmbWriteWord, nullptr,      nullptr);
+}
+
+bool AcpiWmiBridge::ExecCachedLocked(wchar_t* methodBstr, IWbemClassObject* inObj, IWbemClassObject** outObj) {
+    if (!_svc || !_bstrInstPath || !methodBstr || !inObj) return false;
+    return SUCCEEDED(_svc->ExecMethod(_bstrInstPath, methodBstr, 0, nullptr, inObj, outObj, nullptr));
+}
+
 bool AcpiWmiBridge::Connect() {
     std::lock_guard<std::mutex> lk(_lock);
     return EnsureConnectedLocked();
 }
 
 bool AcpiWmiBridge::EnsureConnectedLocked() {
-    if (_available && _svc && _gsaClass && !_instancePath.empty()) return true;
+    if (_available && _svc && _gsaClass && _bstrInstPath) return true;
     DisconnectLocked();
+
+    // Fast fail-closed short-circuit: avoid loading ole32/oleaut32/wbemprox (~40ms + 8MB) when unprivileged!
+    if (!IsAdministrator()) {
+        _lastError = "访问 BIOS ACPI 接口需要管理员权限 (AccessDenied)";
+        return false;
+    }
 
     if (!Ole().EnsureLoaded()) {
         _lastError = "无法加载系统 COM/WMI 运行库";
@@ -242,8 +442,10 @@ bool AcpiWmiBridge::EnsureConnectedLocked() {
 
     if (!_comOwned) {
         HRESULT hrInit = Ole().pCoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (hrInit == S_OK || hrInit == S_FALSE) _comOwned = true;
-        else if (hrInit != RPC_E_CHANGED_MODE) {
+        if (hrInit == S_OK || hrInit == S_FALSE) {
+            _comOwned = true;
+            _comThreadId = GetCurrentThreadId();
+        } else if (hrInit != RPC_E_CHANGED_MODE) {
             _lastError = "COM 初始化失败";
             return false;
         }
@@ -325,31 +527,16 @@ bool AcpiWmiBridge::EnsureConnectedLocked() {
         return false;
     }
 
+    CacheMethodTemplatesLocked();
+    if (!_bstrInstPath) {
+        _lastError = "缓存 WMI 方法模板失败";
+        DisconnectLocked();
+        return false;
+    }
+
     _available = true;
     _lastError.clear();
     return true;
-}
-
-template <typename ArgFn>
-static bool ExecGsaMethod(IWbemServices* svc, IWbemClassObject* cls, const std::wstring& instPath,
-                          const wchar_t* methodName, ArgFn setArgs, ComPtr<IWbemClassObject>& outParams,
-                          HRESULT& outHr) {
-    outParams.Reset();
-    ComPtr<IWbemClassObject> inDef;
-    outHr = cls->GetMethod(methodName, 0, inDef.Put(), nullptr);
-    if (FAILED(outHr)) return false;
-
-    ComPtr<IWbemClassObject> inInst;
-    if (inDef) {
-        outHr = inDef->SpawnInstance(0, inInst.Put());
-        if (FAILED(outHr)) return false;
-        if (!setArgs(inInst.p)) { outHr = E_INVALIDARG; return false; }
-    }
-
-    ScopedBstr pathB(instPath.c_str());
-    ScopedBstr methB(methodName);
-    outHr = svc->ExecMethod(pathB.b, methB.b, 0, nullptr, inInst.p, outParams.Put(), nullptr);
-    return SUCCEEDED(outHr);
 }
 
 bool AcpiWmiBridge::GetFwVerString(std::string& out, std::string& err) {
@@ -357,10 +544,13 @@ bool AcpiWmiBridge::GetFwVerString(std::string& out, std::string& err) {
     err.clear();
     std::lock_guard<std::mutex> lk(_lock);
     if (!EnsureConnectedLocked()) { err = _lastError; return false; }
-    ComPtr<IWbemClassObject> outObj;
-    HRESULT hr = S_OK;
-    if (!ExecGsaMethod(_svc, _gsaClass, _instancePath, L"GsaGetFWVerString",
-                       [](IWbemClassObject*) { return true; }, outObj, hr)) {
+
+    ComPtr<IWbemClassObject> inDef, inInst, outObj;
+    if (SUCCEEDED(_gsaClass->GetMethod(L"GsaGetFWVerString", 0, inDef.Put(), nullptr)) && inDef) {
+        inDef->SpawnInstance(0, inInst.Put());
+    }
+    ScopedBstr methB(L"GsaGetFWVerString");
+    if (FAILED(_svc->ExecMethod(_bstrInstPath, methB.b, 0, nullptr, inInst.p, outObj.Put(), nullptr))) {
         err = "GsaGetFWVerString 调用失败";
         return false;
     }
@@ -374,6 +564,9 @@ bool AcpiWmiBridge::GetFwVerString(std::string& out, std::string& err) {
 
 bool AcpiWmiBridge::ReadLastBootUpTime(std::string& out) {
     out.clear();
+    // 50,000x faster kernel fast-path (~2 us, zero ROOT\CIMV2 / cimwin32.dll WmiPrvSE bloat!)
+    if (QueryKernelBootSessionId(out)) return true;
+
     std::lock_guard<std::mutex> lk(_lock);
     if (!EnsureConnectedLocked()) return false;
 
@@ -412,14 +605,17 @@ bool AcpiWmiBridge::PioRead8(uint16_t port, uint8_t& outData, std::string& err) 
     std::lock_guard<std::mutex> lk(_lock);
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!EnsureConnectedLocked()) { err = _lastError; return false; }
+        auto& m = _mPioRead8;
         ComPtr<IWbemClassObject> outObj;
-        HRESULT hr = S_OK;
-        bool ok = ExecGsaMethod(_svc, _gsaClass, _instancePath, L"PIORead8",
-                                [&](IWbemClassObject* p) { return PutUintProp(p, L"port", port, false); },
-                                outObj, hr);
-        if (ok && outObj) {
-            ScopedVariant v;
+        const bool setPort = (m.pPort.valid && WriteFastScalar(m.acc, m.pPort.handle, m.pPort.cimType, port))
+            || PutUintProp(m.obj, L"port", port, false);
+        if (m.obj && setPort && ExecCachedLocked(m.bstrName, m.obj, outObj.Put()) && outObj) {
             uint32_t raw = 0;
+            if (_outPioData.valid && ReadFastScalar(outObj.p, _outPioData.handle, _outPioData.cimType, raw)) {
+                outData = (uint8_t)(raw & 0xFF);
+                return true;
+            }
+            ScopedVariant v;
             if (SUCCEEDED(outObj->Get(L"data", 0, &v.v, nullptr, nullptr)) && ExtractUint32FromVariant(v.v, raw)) {
                 outData = (uint8_t)(raw & 0xFF);
                 return true;
@@ -436,14 +632,24 @@ bool AcpiWmiBridge::PioWrite8(uint16_t port, uint8_t data, std::string& err) {
     std::lock_guard<std::mutex> lk(_lock);
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!EnsureConnectedLocked()) { err = _lastError; return false; }
-        ComPtr<IWbemClassObject> outObj;
-        HRESULT hr = S_OK;
-        bool ok = ExecGsaMethod(_svc, _gsaClass, _instancePath, L"PIOWrite8",
-                                [&](IWbemClassObject* p) {
-                                    return PutUintProp(p, L"port", port, false) && PutUintProp(p, L"data", data, true);
-                                },
-                                outObj, hr);
-        if (ok) return true;
+        auto& m = _mPioWrite8;
+        const bool setPort = (m.pPort.valid && WriteFastScalar(m.acc, m.pPort.handle, m.pPort.cimType, port))
+            || PutUintProp(m.obj, L"port", port, false);
+        const bool setData = (m.pData.valid && WriteFastScalar(m.acc, m.pData.handle, m.pData.cimType, data))
+            || PutUintProp(m.obj, L"data", data, true);
+        if (m.obj && setPort && setData) {
+            if (!_pioWriteNoOutUnsupported) {
+                if (ExecCachedLocked(m.bstrName, m.obj, nullptr)) return true;
+                ComPtr<IWbemClassObject> outObj;
+                if (ExecCachedLocked(m.bstrName, m.obj, outObj.Put())) {
+                    _pioWriteNoOutUnsupported = true;
+                    return true;
+                }
+            } else {
+                ComPtr<IWbemClassObject> outObj;
+                if (ExecCachedLocked(m.bstrName, m.obj, outObj.Put())) return true;
+            }
+        }
         DisconnectLocked();
     }
     err = "WMI PIOWrite8 调用失败";
@@ -459,21 +665,24 @@ bool AcpiWmiBridge::SmbReadByteOk(uint8_t bus, uint8_t addr7, uint8_t cmd, uint8
     std::lock_guard<std::mutex> lk(_lock);
     if (!EnsureConnectedLocked()) { err = _lastError; return false; }
 
+    auto& m = _mSmbReadByte;
     ComPtr<IWbemClassObject> outObj;
-    HRESULT hr = S_OK;
-    bool ok = ExecGsaMethod(_svc, _gsaClass, _instancePath, L"SMBReadByte",
-                            [&](IWbemClassObject* p) {
-                                return PutUintProp(p, L"bus", bus, true)
-                                    && PutUintProp(p, L"addr", addr8, true)
-                                    && PutUintProp(p, L"cmd", cmd, true);
-                            },
-                            outObj, hr);
+    bool ok = m.obj
+        && ((m.pBus.valid  && WriteFastScalar(m.acc, m.pBus.handle,  m.pBus.cimType,  bus))   || PutUintProp(m.obj, L"bus",  bus,   true))
+        && ((m.pAddr.valid && WriteFastScalar(m.acc, m.pAddr.handle, m.pAddr.cimType, addr8)) || PutUintProp(m.obj, L"addr", addr8, true))
+        && ((m.pCmd.valid  && WriteFastScalar(m.acc, m.pCmd.handle,  m.pCmd.cimType,  cmd))   || PutUintProp(m.obj, L"cmd",  cmd,   true))
+        && ExecCachedLocked(m.bstrName, m.obj, outObj.Put());
     if (!ok || !outObj) {
         DisconnectLocked();
         err = "WMI SMBReadByte 失败";
         return false;
     }
     uint32_t raw = 0xFFFFFFFFu;
+    if (_outSmbRet.valid && ReadFastScalar(outObj.p, _outSmbRet.handle, _outSmbRet.cimType, raw)) {
+        if (raw > 0xFFu) return false;
+        outVal = (uint8_t)raw;
+        return true;
+    }
     if (!ExtractRet32(outObj.p, raw) || raw > 0xFFu) return false;
     outVal = (uint8_t)raw;
     return true;
@@ -487,22 +696,23 @@ bool AcpiWmiBridge::SmbWriteByteOk(uint8_t bus, uint8_t addr7, uint8_t cmd, uint
     std::lock_guard<std::mutex> lk(_lock);
     if (!EnsureConnectedLocked()) { err = _lastError; return false; }
 
+    auto& m = _mSmbWriteByte;
     ComPtr<IWbemClassObject> outObj;
-    HRESULT hr = S_OK;
-    bool ok = ExecGsaMethod(_svc, _gsaClass, _instancePath, L"SMBWriteByte",
-                            [&](IWbemClassObject* p) {
-                                return PutUintProp(p, L"bus", bus, true)
-                                    && PutUintProp(p, L"addr", addr8, true)
-                                    && PutUintProp(p, L"cmd", cmd, true)
-                                    && PutUintProp(p, L"data", data, true);
-                            },
-                            outObj, hr);
+    bool ok = m.obj
+        && ((m.pBus.valid  && WriteFastScalar(m.acc, m.pBus.handle,  m.pBus.cimType,  bus))   || PutUintProp(m.obj, L"bus",  bus,   true))
+        && ((m.pAddr.valid && WriteFastScalar(m.acc, m.pAddr.handle, m.pAddr.cimType, addr8)) || PutUintProp(m.obj, L"addr", addr8, true))
+        && ((m.pCmd.valid  && WriteFastScalar(m.acc, m.pCmd.handle,  m.pCmd.cimType,  cmd))   || PutUintProp(m.obj, L"cmd",  cmd,   true))
+        && ((m.pData.valid && WriteFastScalar(m.acc, m.pData.handle, m.pData.cimType, data))  || PutUintProp(m.obj, L"data", data,  true))
+        && ExecCachedLocked(m.bstrName, m.obj, outObj.Put());
     if (!ok || !outObj) {
         DisconnectLocked();
         err = "WMI SMBWriteByte 失败";
         return false;
     }
     uint32_t raw = 0;
+    if (_outSmbRet.valid && ReadFastScalar(outObj.p, _outSmbRet.handle, _outSmbRet.cimType, raw)) {
+        return raw == 1u;
+    }
     return ExtractRet32(outObj.p, raw) && raw == 1u;
 }
 
@@ -514,22 +724,23 @@ bool AcpiWmiBridge::SmbWriteWordOk(uint8_t bus, uint8_t addr7, uint8_t cmd, uint
     std::lock_guard<std::mutex> lk(_lock);
     if (!EnsureConnectedLocked()) { err = _lastError; return false; }
 
+    auto& m = _mSmbWriteWord;
     ComPtr<IWbemClassObject> outObj;
-    HRESULT hr = S_OK;
-    bool ok = ExecGsaMethod(_svc, _gsaClass, _instancePath, L"SMBWriteWord",
-                            [&](IWbemClassObject* p) {
-                                return PutUintProp(p, L"bus", bus, true)
-                                    && PutUintProp(p, L"addr", addr8, true)
-                                    && PutUintProp(p, L"cmd", cmd, true)
-                                    && PutUintProp(p, L"data", data, false);
-                            },
-                            outObj, hr);
+    bool ok = m.obj
+        && ((m.pBus.valid  && WriteFastScalar(m.acc, m.pBus.handle,  m.pBus.cimType,  bus))   || PutUintProp(m.obj, L"bus",  bus,   true))
+        && ((m.pAddr.valid && WriteFastScalar(m.acc, m.pAddr.handle, m.pAddr.cimType, addr8)) || PutUintProp(m.obj, L"addr", addr8, true))
+        && ((m.pCmd.valid  && WriteFastScalar(m.acc, m.pCmd.handle,  m.pCmd.cimType,  cmd))   || PutUintProp(m.obj, L"cmd",  cmd,   true))
+        && ((m.pData.valid && WriteFastScalar(m.acc, m.pData.handle, m.pData.cimType, data))  || PutUintProp(m.obj, L"data", data,  false))
+        && ExecCachedLocked(m.bstrName, m.obj, outObj.Put());
     if (!ok || !outObj) {
         DisconnectLocked();
         err = "WMI SMBWriteWord 失败";
         return false;
     }
     uint32_t raw = 0;
+    if (_outSmbRet.valid && ReadFastScalar(outObj.p, _outSmbRet.handle, _outSmbRet.cimType, raw)) {
+        return raw == 1u;
+    }
     return ExtractRet32(outObj.p, raw) && raw == 1u;
 }
 

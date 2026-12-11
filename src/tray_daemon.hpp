@@ -14,7 +14,7 @@ namespace checore {
 // Ultra-lightweight (<1 MB Working Set) pure-Win32 resident tray daemon.
 // Displays ONLY the monochrome mouse battery icon in the system tray,
 // polls Logitech HID++ 2.0 battery periodically, and spawns the ephemeral
-// Direct2D+DirectWrite flyout (--panel) on demand (<20ms via shared memory).
+// Direct2D+DirectWrite flyout (--panel) on demand using a shared snapshot.
 class TrayDaemon {
 public:
     explicit TrayDaemon(bool applySavedOnBoot);
@@ -32,11 +32,13 @@ private:
 
     HWND _hwnd = nullptr;
     HICON _trayHicon = nullptr;
+    uint64_t _lastIconSig = UINT64_MAX;
+    std::wstring _lastTipText;
     UINT _msgTaskbarCreated = 0;
 
     UniqueHandle _showEvent;
     UniqueHandle _stopEvent;
-    ULONGLONG _lastPanelSpawnTick = 0;
+    UniqueHandle _panelProcess;
 
     // Single lightweight Win32 mouse worker (64 KB stack; zero WMI/COM/D2D ever loaded in daemon)
     std::mutex _mouseQMutex;
@@ -56,7 +58,8 @@ private:
     void UpdateTrayIconAndTip(bool checkLowBattery);
     void ShowContextMenu();
     void ToggleOrOpenPanel(bool forceOpen);
-    DWORD SpawnOneShotHelper(const std::wstring& args, bool waitForExit, DWORD waitMs = 4000);
+    DWORD SpawnOneShotHelper(const std::wstring& args, bool waitForExit, DWORD waitMs = 4000,
+                             UniqueHandle* process = nullptr);
     void EnqueueMouseRefresh(bool forceRescan);
     void MouseWorkerLoop();
     void OnPowerResume();

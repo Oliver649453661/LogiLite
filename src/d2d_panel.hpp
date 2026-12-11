@@ -4,26 +4,32 @@
 #include "types.hpp"
 #include "util.hpp"
 #include <windows.h>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
-#include <thread>
 #include <vector>
 
 struct ID2D1Factory;
 struct ID2D1RenderTarget;
+struct ID2D1DCRenderTarget;
 struct ID2D1SolidColorBrush;
+struct ID2D1LinearGradientBrush;
+struct ID2D1RadialGradientBrush;
 struct ID2D1Bitmap;
 struct ID2D1BitmapBrush;
 struct ID2D1StrokeStyle;
 struct IDWriteFactory;
 struct IDWriteTextFormat;
+struct IDWriteTextLayout;
 struct IWICImagingFactory;
 struct IWICBitmap;
 
 namespace checore {
+namespace d2d_icons { struct IconGeometryCache; }
 
 class D2dPanelApp {
 public:
@@ -36,6 +42,9 @@ public:
     // Renders offscreen HiDPI PNG preview (identical pipeline to live window!)
     static bool RenderPreviewToPng(const std::wstring& pngPath, const std::string& forceTheme,
                                    bool expandedDrawers, double dpi = 144.0);
+
+    // Prints microsecond-precision UI frame & memory benchmark to stdout
+    static std::string RunUiBenchmark(double dpi = 144.0);
 
 private:
     enum ControlId : int {
@@ -91,15 +100,83 @@ private:
     };
 
     struct Palette {
-        unsigned int chassisTop, chassisBot, dockSurface, well, wellBorder, wellTopGleam;
-        unsigned int segActiveTop, segActiveBot, segActiveBorder;
+        // Plain neutral chassis & recessed surfaces (Glass on the controls, plain panels)
+        unsigned int chassisBg, dockBg, stageSurface, tileSurface, tileSelectedBg, tileBorder;
+        unsigned int recessedTrack, recessedBorder, drawerBg, inputBg;
         unsigned int outerBorder, topHighlight, divider, hoverTint, pressTint;
         unsigned int textPrimary, textSecondary, textMuted;
-        unsigned int accent, accentBright, accentTint, accentBorder;
-        unsigned int trackRail, thumbFill, thumbRim;
+        // Single restrained brand accent + semantic status colors
+        unsigned int accent, accentBright, accentTint, accentBorder, onAccent;
+        // Liquid Glass optical tokens (Clear & Tinted controls, specular meniscus, caustic rim)
+        unsigned int glassClearTop, glassClearMid, glassClearBot;
+        unsigned int glassClearRimTop, glassClearRimMid, glassClearRimBot;
+        unsigned int glassTintedTop, glassTintedBot, glassTintedRimTop, glassTintedRimBot;
+        unsigned int trackRail, knobTop, knobBot, knobRim;
         unsigned int emerald, amber, crimson;
         float shadowAlpha;
     };
+
+    struct GlassSpring {
+        float x = 0.0f;
+        float v = 0.0f;
+        bool initialized = false;
+        bool Step(float target, float omega, float zeta, float dt);
+        void Snap(float value) { x = value; v = 0.0f; initialized = true; }
+    };
+
+    struct SegmentSelection {
+        float Position(int selectedSlot, float dt, bool animate, bool& activeOut, float& stretchOut, float& landGlowOut, uint32_t frameSeq);
+
+        int targetSlot = -1;
+        GlassSpring pos;
+        float landGlow = 0.0f;
+        uint32_t lastStepSeq = 0;
+    };
+
+    struct ToggleAnim {
+        void Step(bool on, bool pressed, float dt, bool animate, bool& activeOut, uint32_t frameSeq);
+
+        GlassSpring pos;
+        GlassSpring lens;
+        uint32_t lastStepSeq = 0;
+    };
+
+    struct BrushCache {
+        bool valid = false;
+        bool isDark = true;
+        ID2D1LinearGradientBrush* offscreenBg = nullptr;
+        ID2D1LinearGradientBrush* clearBody = nullptr;
+        ID2D1LinearGradientBrush* clearHoverBody = nullptr;
+        ID2D1LinearGradientBrush* tintedBody = nullptr;
+        ID2D1LinearGradientBrush* tintedHoverBody = nullptr;
+        ID2D1LinearGradientBrush* clearMeniscus = nullptr;
+        ID2D1LinearGradientBrush* tintedMeniscus = nullptr;
+        ID2D1LinearGradientBrush* clearCaustic = nullptr;
+        ID2D1LinearGradientBrush* tintedCaustic = nullptr;
+        ID2D1LinearGradientBrush* clearRim = nullptr;
+        ID2D1LinearGradientBrush* tintedRim = nullptr;
+        ID2D1LinearGradientBrush* knobRest = nullptr;
+        ID2D1LinearGradientBrush* knobLens = nullptr;
+        ID2D1LinearGradientBrush* lensMeniscus = nullptr;
+        ID2D1LinearGradientBrush* toggleFill = nullptr;
+        ID2D1LinearGradientBrush* topSpecBar = nullptr;
+        ID2D1RadialGradientBrush* pressLightClear = nullptr;
+        ID2D1RadialGradientBrush* pressLightTinted = nullptr;
+        void Release();
+    };
+
+    struct PressLightState {
+        ControlId id = CID_NONE;
+        float x = 0.0f;
+        float y = 0.0f;
+        float intensity = 0.0f;
+        bool held = false;
+    };
+
+    // Cached Win32 cursors (zero LoadCursorW churn on WM_SETCURSOR)
+    HCURSOR _curArrow = nullptr;
+    HCURSOR _curHand = nullptr;
+    HCURSOR _curIbeam = nullptr;
 
     DWORD _ownerPid = 0;
     int _anchorX = 0;
@@ -126,6 +203,7 @@ private:
     ControlId _draggingSlider = CID_NONE;
     float _dragTrackX = 0;
     float _dragTrackW = 0;
+    int _dpiBeforeDrag = 4800;
     int _liveBri = 85;
     int _liveSpd = 4;
     int _liveFanManual = 50;
@@ -146,24 +224,30 @@ private:
     // Hover / Press / Tooltip / Scroll
     ControlId _hoverId = CID_NONE;
     ControlId _pressedId = CID_NONE;
-    ULONGLONG _hoverStartTick = 0;
+    float _pressX = 0.0f;
+    float _pressY = 0.0f;
     bool _tooltipShown = false;
+    bool _trackingMouse = false;
     std::vector<HitRect> _hits;
     float _scrollOffset = 0.0f;
     float _contentUpperHeight = 0.0f;
     float _viewportUpperHeight = 0.0f;
 
-    // Animation
+    // Animation (damped springs ported from liquid-glass physics)
     ULONGLONG _openedTick = 0;
-    ULONGLONG _animStartTick = 0;
+    ULONGLONG _lastFrameTick = 0;
     bool _closing = false;
     bool _closeRequestedByExit = false;
     bool _closeRequestedByElevate = false;
-    float _winAlpha = 1.0f;
-    float _slideY = 0.0f;
-    float _tMasterLight = 1.0f;
-    float _tRamEnable = 1.0f;
-    float _tAutoStart = 0.0f;
+    bool _animateSelection = true;
+    bool _selectionAnimating = false;
+    RECT _selectionArea{};
+    bool _paintQueued = false;
+    SegmentSelection _lightModeLens, _fanProfileLens, _reportRateLens, _mouseModeLens, _dpiPresetLens;
+    ToggleAnim _lightToggleAnim, _ramToggleAnim, _autoStartToggleAnim;
+    ControlId _sliderAnimId = CID_NONE;
+    GlassSpring _sliderLensSpring;
+    PressLightState _pressLight;
 
     // Geometry & DPI
     HWND _hwnd = nullptr;
@@ -193,27 +277,72 @@ private:
     IDWriteTextFormat* _tfMonoSm = nullptr;
     IDWriteTextFormat* _tfMonoXs = nullptr;
 
-    IWICBitmap* _surfaceBmp = nullptr;
+    struct TextLayoutEntry {
+        uint64_t hash = 0;
+        IDWriteTextFormat* tf = nullptr;
+        std::wstring text;
+        int wQ = 0;
+        int hQ = 0;
+        int align = 0;
+        IDWriteTextLayout* layout = nullptr;
+        uint32_t lastUse = 0;
+    };
+
+    struct MonoDigitFontCache {
+        IDWriteTextFormat* tf = nullptr;
+        IDWriteTextLayout* glyphs[16] = {}; // '0'..'9', '%', '°', '-', '~', 'C', 'L'
+        float advance = 0.0f;
+        float glyphH = 0.0f;
+        bool ready = false;
+        void Release();
+    };
+
+    struct CaretPixelBackup {
+        bool valid = false;
+        bool drawn = false;
+        RECT pxRect{};
+        std::vector<uint32_t> saved;
+    };
+
+    ID2D1DCRenderTarget* _dcRt = nullptr;
     ID2D1RenderTarget* _rt = nullptr;
     ID2D1SolidColorBrush* _br = nullptr;
     ID2D1Bitmap* _noiseBmp = nullptr;
     ID2D1BitmapBrush* _noiseBrush = nullptr;
+    BrushCache _brushes;
+    d2d_icons::IconGeometryCache* _iconCache = nullptr;
+    std::vector<TextLayoutEntry> _textCache;
+    std::array<int16_t, 256> _textBuckets{};
+    uint32_t _textCacheGen = 0;
+    MonoDigitFontCache _monoCache[4];
+    CaretPixelBackup _caretBackup;
+    HDC _dibDc = nullptr;
     HBITMAP _dibBmp = nullptr;
     void* _dibBits = nullptr;
+    HDC _tileDc = nullptr;
+    HBITMAP _tileBmp = nullptr;
+    void* _tileBits = nullptr;
+    int _tilePxW = 0;
+    int _tilePxH = 0;
+    bool _tileBound = false;
+    uint32_t _paintSeq = 0;
+    bool _frameValid = false;
     int _surfPxW = 0;
     int _surfPxH = 0;
 
-    // Dual serialized hardware workers inside --panel
+    // Dual serialized hardware workers with lean Win32 thread stacks (128 KB MB / 64 KB Mouse)
     UniqueHandle _stopWorkersEvent;
     std::mutex _mbQMutex;
     std::queue<std::function<void()>> _mbQ;
+    std::optional<AppConfig> _pendingConfig;
     UniqueHandle _mbQSignal;
     bool _hasCoalescedLight = false;
     LightingRequest _coalescedLightReq;
     std::string _coalescedLightLabel;
     std::atomic<bool> _mbRefreshPending{ false };
     std::atomic<bool> _mbForceRescan{ false };
-    std::thread _mbWorker;
+    std::atomic<uint64_t> _mbWriteGen{ 0 };
+    UniqueHandle _mbWorker;
 
     std::mutex _mouseQMutex;
     std::queue<std::function<void()>> _mouseQ;
@@ -222,33 +351,55 @@ private:
     int _coalescedDpiVal = 0;
     std::atomic<bool> _mouseRefreshPending{ false };
     std::atomic<bool> _mouseForceRescan{ false };
-    std::thread _mouseWorker;
+    std::atomic<uint64_t> _mouseWriteGen{ 0 };
+    UniqueHandle _mouseWorker;
+
+    static DWORD WINAPI MbWorkerThunk(LPVOID param);
+    static DWORD WINAPI MouseWorkerThunk(LPVOID param);
 
     std::mutex _uiSyncLock;
     std::queue<std::function<void()>> _uiCallbacks;
 
     // Initialization & Teardown
     bool InitGraphics();
+    bool EnsureWicFactory();
     void ShutdownGraphics();
+    void HibernateGraphics();
+    void ReleaseRenderTargetOnly();
+    void ClearTextLayoutCache();
+    void ReleaseSurface();
     bool EnsureSurface(int pxW, int pxH);
+    bool EnsureRenderTarget();
+    IDWriteTextLayout* GetCachedTextLayout(const std::wstring& txt, IDWriteTextFormat* tf, float w, float h, int align);
+    bool TryDrawMonoNumber(const std::wstring& txt, IDWriteTextFormat* tf, float x, float y, float w, float h, int align);
+    bool ToggleCaretDirectPixels(bool presentToWindow);
+    void RestoreCaretPixels();
     void StartWorkers();
     void StopAndDrainWorkers();
     void MbWorkerLoop();
     void MouseWorkerLoop();
 
     void PostUi(std::function<void()> fn);
+    void DrainUiCallbacks();
     void SetStatus(const std::string& utf8Msg, int tone);
     void NotifyDaemonSync();
 
     // Layout & Rendering
     Palette GetPalette() const;
+    void EnsureBrushCache(const Palette& pal);
     bool ApplyDwmBackdrop();
     void EnsureFrostNoiseBrush();
-    float ComputeUpperContentHeight() const;
+    std::array<float, 4> ComputeUpperSectionHeights() const;
     float ComputeDesiredWindowHeight() const;
-    void LayoutAndPaint(bool pushToWindow);
-    void PresentWindow();
-    void BeginCloseAnimation();
+    bool GetControlPixelRect(ControlId id, float padDip, RECT& outRect) const;
+    bool LayoutAndPaint(bool pushToWindow, const RECT* dirtyPixels = nullptr, bool isAnimTick = false);
+    void PresentWindow(const RECT* dirtyPixels);
+    void RequestPaint();
+    void PaintControls(ControlId first, ControlId second = CID_NONE);
+    void PaintControlRow(ControlId id, float extraTopDip = 4.0f, float extraBotDip = 4.0f);
+    void PaintBand(int bandIdx);
+    bool TryFastScroll(float oldScroll, float newScroll, bool presentToWindow);
+    void ClosePanel(bool lostFocus = false);
 
     // Input handling
     static LRESULT CALLBACK WndProcThunk(HWND hw, UINT msg, WPARAM wp, LPARAM lp);
@@ -260,13 +411,14 @@ private:
     void HandleChar(wchar_t ch);
 
     // Hardware dispatches
-    void SaveConfigQuiet();
+    void QueueConfigSave();
     void DispatchLighting(bool saveFlash, const std::string& okLabel);
     void DispatchFanProfile(const std::string& profId, const std::string& label);
     void CommitSingleFanManual();
     void CommitSingleFanCurve();
     void SetSelectedFanMode(bool manual);
     void ApplyTypedHex();
+    int FindDpiPresetSlot(int dpi) const;
     void ApplyDpi(int dpi);
     void ApplyTypedDpi();
     void ApplyReportRate(int hz);
