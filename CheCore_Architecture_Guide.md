@@ -55,7 +55,7 @@ CheCore 是一个 C++20 单文件 Windows 程序。默认入口运行托盘，�
 
 ## 硬件边界
 
-- **鼠标**　`src/native_hid.cpp` 负责设备枚举和可取消的重叠 I/O。`src/hidpp_mouse.cpp` 使用 `Local\CheCore_Mouse_Hid_Mutex` 保护整个事务，超时即返回。已验证的 `046D:C547` 无线接收器可以连续请求电量、DPI、回报率和板载模式。按设备、功能与请求标识匹配响应，缺失或异常时回退到逐项读取。写命令始终串行。板载 S1 仅支持格式 `0x04` 和 255/256 字节扇区，校验原始 CRC16-CCITT，写后逐字节回读。
+- **鼠标**　`src/native_hid.cpp` 负责设备枚举和可取消的重叠 I/O。`src/hidpp_mouse.cpp` 使用 `Local\CheCore_Mouse_Hid_Mutex` 保护整个事务，超时即返回。已验证的 `046D:C547` 无线接收器可以连续请求电量、DPI、回报率和板载模式。按设备、功能与请求标识匹配响应，缺失或异常时回退到逐项读取。冷探测时主槽位复查与其他槽位的 Ping 共用 880 ms 预算，完整枚举与系统调度另计。写命令始终串行。板载 S1 仅支持格式 `0x04` 和 255/256 字节扇区，校验原始 CRC16-CCITT，写后逐字节回读。
 - **主板灯**　`src/it5702_rgb.cpp` 使用 64 字节 HID Feature Report，先验证固件签名，分区写入后再应用。显式保存才会发出 `0x5E`。`src/hardware_hub.cpp` 允许 USB 灯控与内存灯总线并行，创建的线程必须先结束才能回收任务对象。
 - **主板接口**　`src/acpi_wmi.cpp` 动态加载 COM/WMI 并访问 `root\wmi` 下的 `GSA1_ACPIMethod`。ISA 和 SMBus 锁获取失败时停止操作。启动标识每次都查询内核，仅在启动时间和时区偏移一致时复用格式化结果。
 - **风扇**　`src/fan_controller.cpp` 管理 IT8689E。保留 Bank 2 的硬件平滑设置，清除 `sg+4` 的 bit 7 并回读。CPU、CPU OPT 和 Pump 不允许定速，曲线下限 25%，满速温度上限 80°C。没有可信基线时禁用 BIOS 恢复。存在定速通道时，正常退出会尝试恢复硬件温控。强制杀进程或断电不能保证执行该流程。

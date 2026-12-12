@@ -92,7 +92,7 @@ function Get-RuntimeProcesses {
 }
 
 function Get-DaemonId {
-    $hwnd = [CheCore.Deployment]::FindWindowW('CheCore_Daemon_Wnd',$null)
+    $hwnd = [CheCore.Deployment]::FindWindowW('CheCore_Daemon_Wnd',[IntPtr]::Zero)
     if ($hwnd -eq [IntPtr]::Zero) { return 0 }
     [uint32]$ownerId = 0
     [void][CheCore.Deployment]::GetWindowThreadProcessId($hwnd,[ref]$ownerId)
@@ -104,7 +104,7 @@ function Get-DaemonId {
 function Stop-Runtime {
     $daemonId = Get-DaemonId
     if ($daemonId) {
-        $hwnd = [CheCore.Deployment]::FindWindowW('CheCore_Daemon_Wnd',$null)
+        $hwnd = [CheCore.Deployment]::FindWindowW('CheCore_Daemon_Wnd',[IntPtr]::Zero)
         [uint32]$checkId = 0
         [void][CheCore.Deployment]::GetWindowThreadProcessId($hwnd,[ref]$checkId)
         if ($daemonId -ne $checkId -or
@@ -121,6 +121,9 @@ function Stop-Runtime {
 
 function Start-Runtime {
     if ($task -and $task.State -ne 'Disabled') {
+        $readyBy = [DateTime]::UtcNow.AddSeconds(5)
+        while ((Get-ScheduledTask -TaskName $taskName -TaskPath '\').State -eq 'Running' -and
+               [DateTime]::UtcNow -lt $readyBy) { Start-Sleep -Milliseconds 100 }
         Start-ScheduledTask -TaskName $taskName -TaskPath '\'
     } else {
         Start-Process -FilePath $target -ArgumentList '--elevated' -WorkingDirectory $runtime -WindowStyle Hidden
@@ -141,7 +144,11 @@ function Start-Runtime {
 
 function Test-HardwareSnapshot([string]$Label) {
     # Opt-in read-only measurements. Never call a setting or flash command here.
-    $output = & $target --bench-backend | Out-String
+    $oldEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $output = & $target --bench-backend | Out-String
+    } finally { [Console]::OutputEncoding = $oldEncoding }
     if ($LASTEXITCODE -ne 0 -or $output -notmatch 'MbColdProbe') { throw "Backend check failed ($Label)" }
     [IO.File]::WriteAllText((Join-Path $backup "$Label.txt"),$output)
     foreach ($text in ($output -split '\r?\n')) {
@@ -162,8 +169,10 @@ using System;
 using System.Runtime.InteropServices;
 namespace CheCore {
     public static class Deployment {
-        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-        public static extern IntPtr FindWindowW(string cls, string name);
+        // PowerShell converts $null to an empty managed string, which matches
+        // only untitled windows. Use an actual null pointer for any title.
+        [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        public static extern IntPtr FindWindowW(string cls, IntPtr name);
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
         [DllImport("user32.dll")]

@@ -122,25 +122,26 @@ HANDLE HidppClient::EnsureConnectedLocked() {
         const uint8_t wiredOrder[7] = { 0xFF, 1, 2, 3, 4, 5, 6 };
         const uint8_t* indices = looksLikeReceiver ? rcvOrder : wiredOrder;
 
-        // A stationary PRO X can still be waking when the initial pings expire.
-        // Revisit the primary slot once after the other slots, on this same handle.
-        const bool lateRetry = dev.productId == 0xC547;
-        for (int i = 0; i < (lateRetry ? 8 : 7); i++) {
-            uint8_t idx = indices[i == 7 ? 0 : i];
+        // Give a sleeping PRO X one last chance on the primary slot without
+        // extending the original offline budget. The other slots are still
+        // checked. Non-C547 receivers keep their original timings.
+        const bool proX = dev.productId == 0xC547;
+        const auto deadline = GetTickCount64() + 880;
+        for (int i = 0; i < (proX ? 8 : 7); ++i) {
+            const uint8_t idx = indices[i == 7 ? 0 : i];
             uint8_t ping[20] = {};
-            // Primary slot (i==0): an awake mouse replies in ~3ms; if a stationary LIGHTSPEED mouse is in
-            // RF sniff/sleep mode, the first ping wakes the radio and an immediate retry catches it cleanly!
-            bool pingOk = false;
-            if (i == 0) {
-                pingOk = CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, 220) && ping[2] == 0x00 && ping[6] == 0x5A;
-                if (!pingOk) {
-                    pingOk = CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, 360) && ping[2] == 0x00 && ping[6] == 0x5A;
+            auto probe = [&](DWORD budget) {
+                if (proX) {
+                    const auto now = GetTickCount64();
+                    if (now >= deadline) return false;
+                    budget = std::min<DWORD>(budget, DWORD(deadline - now));
                 }
-            } else {
-                pingOk = CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, i == 7 ? 320 : 65) &&
-                         ping[2] == 0x00 && ping[6] == 0x5A;
-            }
-            if (!pingOk) continue;
+                return CommandLocked(h.Get(), idx, 0, 1, pingArgs, 3, ping, budget) &&
+                       ping[2] == 0 && ping[6] == 0x5A;
+            };
+            const bool found = i == 0 ? (probe(proX ? 150 : 220) || probe(proX ? 260 : 360))
+                                      : probe(i == 7 ? 200 : proX ? 35 : 65);
+            if (!found) continue;
 
             const uint8_t dpiReq[2] = { 0x22, 0x01 };
             uint8_t dpiQ[20] = {};
