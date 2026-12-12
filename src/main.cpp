@@ -69,25 +69,41 @@ int RunCli(const std::vector<std::wstring>& args) {
     std::string cmd = ToLowerAscii(WideToUtf8(args[0]));
 
     if (cmd == "--panel") {
-        DWORD ownerPid = (DWORD)_wtoi(FindFlagValue(args, L"--owner-pid").c_str());
         int ax = _wtoi(FindFlagValue(args, L"--anchor-x").c_str());
         int ay = _wtoi(FindFlagValue(args, L"--anchor-y").c_str());
-        D2dPanelApp panel(ownerPid, ax, ay);
+        D2dPanelApp panel(ax, ay);
         return panel.RunInteractive();
     }
 
     if (cmd == "--render-preview" && args.size() >= 2) {
         std::wstring pngPath = args[1];
-        std::string theme = args.size() >= 3 ? ToLowerAscii(WideToUtf8(args[2])) : "dark";
+        std::string theme =
+            args.size() >= 3 && !args[2].starts_with(L"--") ? ToLowerAscii(WideToUtf8(args[2])) : "dark";
         bool expanded = HasFlag(args, L"--expanded");
-        bool ok = D2dPanelApp::RenderPreviewToPng(pngPath, theme, expanded, 144.0);
+        auto name = ToLowerAscii(WideToUtf8(FindFlagValue(args, L"--page")));
+        if ((!name.empty() && name != "mouse" && name != "cooling" && name != "lighting") ||
+            (theme != "dark" && theme != "light"))
+            return 2;
+        const auto page = name == "cooling"    ? panel::Page::Cooling
+                          : name == "lighting" ? panel::Page::Lighting
+                                               : panel::Page::Mouse;
+        auto dpiArg = FindFlagValue(args, L"--dpi");
+        if ((HasFlag(args, L"--page") && name.empty()) ||
+            (HasFlag(args, L"--dpi") &&
+             (dpiArg.empty() || dpiArg.find_first_not_of(L"0123456789") != std::wstring::npos)))
+            return 2;
+        int dpi = dpiArg.empty() ? 144 : _wtoi(dpiArg.c_str());
+        if (dpi < 96 || dpi > 384) return 2;
+        bool ok = D2dPanelApp::RenderPreviewToPng(pngPath, theme, expanded, dpi, page, HasFlag(args, L"--offline"));
         PrintStdoutUtf8(ok ? ("RENDERED_OK: " + WideToUtf8(pngPath) + "\r\n") : "RENDER_FAILED\r\n");
         return ok ? 0 : 1;
     }
 
     if (cmd == "--bench-ui") {
-        PrintStdoutUtf8(D2dPanelApp::RunUiBenchmark(144.0));
-        return 0;
+        auto report = D2dPanelApp::RunUiBenchmark(144.0);
+        PrintStdoutUtf8(report);
+        return report.find("OK_LIVE") != std::string::npos && report.find("wakeOk=YES") != std::string::npos ? 0
+                                                                                                             : 1;
     }
 
     if (cmd == "--bench-backend") {
@@ -110,7 +126,7 @@ int RunCli(const std::vector<std::wstring>& args) {
         volatile size_t sink = 0;
         t0 = nowUs();
         for (int i = 0; i < 100000; ++i) {
-            sink += (IsAdministrator() ? 1 : 0) + GetExeDir().size();
+            sink = sink + (IsAdministrator() ? 1 : 0) + GetExeDir().size();
         }
         double cachedSysUs = (nowUs() - t0) / 100000.0;
 
@@ -285,7 +301,7 @@ int RunCli(const std::vector<std::wstring>& args) {
 
     if (cmd == "--lights-off" || cmd == "--lights-on") {
         AppConfig cfg = AppConfig::Load();
-        cfg.lightsEnabled = (cmd == "--lights-on");
+        cfg.SetLightsEnabled(cmd == "--lights-on");
         std::string ignored;
         cfg.Save(ignored);
         LightingApplyResult res = hub.ApplyLighting(LightingRequest::FromConfig(cfg, false));
@@ -358,9 +374,9 @@ int RunCli(const std::vector<std::wstring>& args) {
         "  --rgb <mode> <#RRGGBB> [bri] [spd] [--save] Set RGB effect\r\n"
         "  --fan-profile <Bios|Silent|Standard|Turbo|Full>\r\n"
         "  --diag-ram [#RRGGBB] [--out file.json]      Diagnose ENE 6K5830 DDR5 RAM RGB\r\n"
-        "  --render-preview <png> <light|dark> [--expanded]\r\n"
-        "  --bench-ui | --bench-backend                Run UI / hardware latency & memory benchmarks\r\n"
-    );
+        "  --render-preview <png> <light|dark> [--page mouse|cooling|lighting] [--expanded] [--offline] [--dpi "
+        "N]\r\n"
+        "  --bench-ui | --bench-backend                Run UI / hardware latency & memory benchmarks\r\n");
     return 0;
 }
 

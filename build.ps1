@@ -1,3 +1,10 @@
+[CmdletBinding()]
+param(
+  [ValidateRange(1, 32)][int]$Jobs = [Math]::Min(6, [Environment]::ProcessorCount),
+  [switch]$Rebuild,
+  [switch]$Tests
+)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $srcDir = Join-Path $root 'src'
@@ -5,6 +12,7 @@ $distDir = Join-Path $root 'dist'
 $objDir = Join-Path $root '.build_obj'
 $iconPath = Join-Path $root 'assets\CheCore.ico'
 $outExe = Join-Path $distDir 'CheCore.exe'
+if ($Tests) { $outExe = Join-Path $distDir 'CheCoreTests.exe' }
 
 # Locate MinGW-w64 GCC 14+ (prefers local D:\R\rtools45 static posix toolchain, falls back to PATH)
 $toolchainBin = $null
@@ -21,13 +29,17 @@ foreach ($c in $candidates) {
   }
 }
 if ($toolchainBin) {
-  $env:PATH = "$toolchainBin;$env:PATH"
+  $compiler = Join-Path $toolchainBin 'g++.exe'
+  $resourceCompiler = Join-Path $toolchainBin 'windres.exe'
 } else {
   $gppCmd = Get-Command 'g++.exe' -ErrorAction SilentlyContinue
   $wrCmd = Get-Command 'windres.exe' -ErrorAction SilentlyContinue
   if (-not $gppCmd -or -not $wrCmd) {
     throw 'MinGW-w64 g++.exe / windres.exe not found. Expected D:\R\rtools45\x86_64-w64-mingw32.static.posix\bin or PATH.'
   }
+  $compiler = $gppCmd.Source
+  $resourceCompiler = $wrCmd.Source
+  $toolchainBin = Split-Path -Parent $compiler
 }
 
 if (-not (Test-Path $iconPath)) {
@@ -38,24 +50,20 @@ if (-not (Test-Path $iconPath)) {
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 New-Item -ItemType Directory -Path $objDir -Force | Out-Null
 
-$sources = Get-ChildItem -Path $srcDir -Filter '*.cpp' | Sort-Object Name | ForEach-Object { $_.FullName }
+$sources = @(Get-ChildItem -Path $srcDir -Filter '*.cpp' | Sort-Object Name | ForEach-Object { $_.FullName })
+if ($Tests) {
+  $sources = @($sources | Where-Object { [IO.Path]::GetFileName($_) -ne 'main.cpp' })
+  $sources += Join-Path $root 'tests\native_tests.cpp'
+}
 if ($sources.Count -eq 0) { throw "No C++ source files found in $srcDir" }
 
-Write-Host "Building CheCore.exe (Pure Native C++20 Win32 + Dynamic Direct2D/DirectWrite + Dynamic WMI, $($sources.Count) translation units)..." -ForegroundColor Cyan
-
-# 1. Compile Win32 resources (icon + PerMonitorV2 manifest + version info)
-$resRc = Join-Path $srcDir 'resource.rc'
-$resObj = Join-Path $objDir 'resource.o'
-& windres.exe -I $srcDir $resRc -O coff -o $resObj
-if ($LASTEXITCODE -ne 0) {
-  throw "windres.exe failed with exit code $LASTEXITCODE"
-}
-
-# 2. Compile & link native single-binary executable (Zero heavy DLLs in static IAT!)
+# Parallel GCC LTO writes unquoted temp paths into a generated Makefile.
+# A serial LTO link keeps the same optimization level in paths with spaces.
+$lto = if ($objDir -match '\s' -or !(Get-Command make.exe -ErrorAction SilentlyContinue)) { '-flto=1' } else { '-flto=auto' }
 $cxxFlags = @(
   '-std=c++20',
   '-O3',
-  '-flto=auto',
+  $lto,
   '-fno-rtti',
   '-Wall',
   '-Wextra',
@@ -70,11 +78,11 @@ $cxxFlags = @(
 )
 
 $ldFlags = @(
-  '-flto=auto',
+  $lto,
   '-municode',
   '-mwindows',
   '-static',
-  '-Wl,--gc-sections',
+  '-Wl,--gc-sections,--no-insert-timestamp',
   '-s'
 )
 
@@ -89,30 +97,85 @@ $sysLibs = @(
   '-lpsapi'
 )
 
-$tmpExe = "$outExe.new"
-$allArgs = $cxxFlags + $sources + @($resObj) + $ldFlags + @('-o', $tmpExe) + $sysLibs
-& g++.exe @allArgs
-if ($LASTEXITCODE -ne 0) {
-  Remove-Item -Path $tmpExe -Force -ErrorAction SilentlyContinue
-  throw "g++.exe failed with exit code $LASTEXITCODE"
-}
-
-$replacedInUse = $false
-if (Test-Path $outExe) {
+# Avoid changing the caller's PATH and TEMP after a build. The lock also
+# prevents two builds from reusing a half-written object or resource.
+$oldPath, $oldTemp, $oldTmp = $env:PATH, $env:TEMP, $env:TMP
+$lock = [IO.File]::Open((Join-Path $objDir 'build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+  $env:PATH = "$toolchainBin;$oldPath"
+  $env:TEMP = $env:TMP = $objDir
+  $resObj = Join-Path $objDir 'resource.o'
+  # windres passes -I through a second preprocessor command which drops
+  # quotes around directories containing spaces. Keep that invocation relative.
+  Push-Location -LiteralPath $srcDir
   try {
-    Remove-Item -Path $outExe -Force -ErrorAction Stop
-  } catch {
-    $prevExe = "$outExe.prev"
-    Remove-Item -Path $prevExe -Force -ErrorAction SilentlyContinue
-    Move-Item -Path $outExe -Destination $prevExe -Force
-    $replacedInUse = $true
+    & $resourceCompiler -I . 'resource.rc' -O coff -o '..\.build_obj\resource.o'
+    if ($LASTEXITCODE -ne 0) { throw "windres.exe failed ($LASTEXITCODE)" }
+  } finally {
+    Pop-Location
   }
-}
-Move-Item -Path $tmpExe -Destination $outExe -Force
-Remove-Item -Path $objDir -Recurse -Force -ErrorAction SilentlyContinue
 
-$fi = Get-Item $outExe
-Write-Host ("Build succeeded: {0} ({1:N1} KB)" -f $fi.FullName, ($fi.Length / 1KB)) -ForegroundColor Green
-if ($replacedInUse) {
-  Write-Host 'Note: Previous running instance was moved to CheCore.exe.prev; exit and relaunch CheCore.exe to use the new build.' -ForegroundColor Yellow
+  # Hash the small set of project headers and each translation unit independently.
+  # Missing objects, changed flags, toolchain or headers invalidate the cache.
+  $headers = Get-ChildItem -LiteralPath $srcDir -Filter '*.hpp' | Sort-Object Name
+  $key = @($compiler, (Get-Item -LiteralPath $compiler).LastWriteTimeUtc.Ticks,
+           ($cxxFlags -join ' '), (Get-FileHash -LiteralPath $PSCommandPath).Hash,
+           (($headers | Get-FileHash | ForEach-Object { $_.Hash }) -join ',')) -join '|'
+  $objects = @()
+  $pending = foreach ($file in $sources) {
+    $obj = Join-Path $objDir ([IO.Path]::GetFileNameWithoutExtension($file) + '.o')
+    $objects += $obj
+    $stamp = "$obj.key"
+    $hash = "$key|$((Get-FileHash -LiteralPath $file).Hash)"
+    if ($Rebuild -or !(Test-Path -LiteralPath $obj) -or !(Test-Path -LiteralPath $stamp) -or
+        [IO.File]::ReadAllText($stamp) -ne $hash) {
+      [PSCustomObject]@{ Source=$file; Object=$obj; Key=$hash; Stamp=$stamp }
+    }
+  }
+  $queue = @($pending | Where-Object { $_ })
+  Write-Host "Compiling $($queue.Count)/$($sources.Count) files with up to $Jobs jobs..." -ForegroundColor Cyan
+  for ($i=0; $i -lt $queue.Count; $i+=$Jobs) {
+    $running = @()
+    try {
+      foreach ($unit in $queue[$i..([Math]::Min($queue.Count, $i+$Jobs)-1)]) {
+        $opt = [Diagnostics.ProcessStartInfo]::new()
+        $opt.FileName = $compiler
+        $opt.WorkingDirectory = $root
+        $opt.UseShellExecute = $false
+        $opt.CreateNoWindow = $true
+        $opt.RedirectStandardError = $true
+        $opt.Arguments = ($cxxFlags -join ' ') + ' -c "' + $unit.Source + '" -o "' + $unit.Object + '.tmp"'
+        $process = [Diagnostics.Process]::Start($opt)
+        $running += [PSCustomObject]@{ P=$process; Unit=$unit; Errors=$process.StandardError.ReadToEndAsync() }
+      }
+    } finally {
+      $failed = $false
+      foreach ($job in $running) {
+        $job.P.WaitForExit()
+        $diagnostics = $job.Errors.GetAwaiter().GetResult()
+        if ($diagnostics) { Write-Host $diagnostics }
+        if ($job.P.ExitCode -eq 0) {
+          Move-Item -LiteralPath "$($job.Unit.Object).tmp" -Destination $job.Unit.Object -Force
+          [IO.File]::WriteAllText($job.Unit.Stamp, $job.Unit.Key)
+        } else { $failed = $true }
+        $job.P.Dispose()
+      }
+    }
+    if ($failed) { throw 'C++ compilation failed. See the diagnostics above.' }
+  }
+  $tmpExe = "$outExe.new"
+  $allArgs = $cxxFlags + $objects + @($resObj) + $ldFlags + @('-o', $tmpExe) + $sysLibs
+  & $compiler @allArgs
+  if ($LASTEXITCODE -ne 0) { throw "Link failed ($LASTEXITCODE)" }
+  # Never delete the last good executable if a build or file replacement fails.
+  if (Test-Path -LiteralPath $outExe) {
+    [IO.File]::Replace($tmpExe, $outExe, "$outExe.prev")
+  } else {
+    [IO.File]::Move($tmpExe, $outExe)
+  }
+  $fi = Get-Item -LiteralPath $outExe
+  Write-Host ("Build succeeded: {0} ({1:N1} KiB)" -f $fi.FullName, ($fi.Length / 1KB)) -ForegroundColor Green
+} finally {
+  $env:PATH, $env:TEMP, $env:TMP = $oldPath, $oldTemp, $oldTmp
+  $lock.Dispose()
 }

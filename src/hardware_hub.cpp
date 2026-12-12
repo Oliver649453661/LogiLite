@@ -45,7 +45,7 @@ SystemSnapshot HardwareHub::ReadFullSnapshot(bool forceRescan) {
     HANDLE hThread = CreateThread(nullptr, 64 * 1024, mouseProc, &task, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     SystemSnapshot snap = ReadMotherboardSnapshot(forceRescan);
     if (hThread) {
-        WaitForSingleObject(hThread, 10000);
+        WaitForSingleObject(hThread, INFINITE);
         CloseHandle(hThread);
         snap.mouse = std::move(task.out);
     } else {
@@ -127,7 +127,7 @@ LightingApplyResult HardwareHub::ApplyLighting(const LightingRequest& req) {
     res.ramOk = _ramRgb.ApplyAllDimms(ramMode, rR, rG, rB, ramBri, ramSpd, res.ramError);
 
     if (hMbThread) {
-        WaitForSingleObject(hMbThread, 10000);
+        WaitForSingleObject(hMbThread, INFINITE);
         CloseHandle(hMbThread);
         res.mbOk = mbTask.ok;
         res.mbFlashSaved = mbTask.flashSaved;

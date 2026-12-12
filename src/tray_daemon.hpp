@@ -12,7 +12,7 @@
 namespace checore {
 
 // Ultra-lightweight (<1 MB Working Set) pure-Win32 resident tray daemon.
-// Displays ONLY the monochrome mouse battery icon in the system tray,
+// Displays the mouse battery icon in the system tray,
 // polls Logitech HID++ 2.0 battery periodically, and spawns the ephemeral
 // Direct2D+DirectWrite flyout (--panel) on demand using a shared snapshot.
 class TrayDaemon {
@@ -27,6 +27,7 @@ private:
     HidppClient _mouse;
     SnapshotShmClient _shm;
     MouseSnapshot _lastMouse;
+    bool _lightTaskbar = false;
     bool _lowBatteryNotified = false;
     bool _isAdmin = false;
 

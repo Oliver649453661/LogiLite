@@ -79,8 +79,8 @@ std::wstring Utf8ToWide(const std::string& s);
 std::string WideToUtf8(const std::wstring& s);
 std::string ToLowerAscii(const std::string& s);
 std::string TrimAscii(const std::string& s);
-std::wstring GetExePath();
-std::wstring GetExeDir();
+const std::wstring& GetExePath();
+const std::wstring& GetExeDir();
 std::wstring GetConfigPath();
 std::wstring GetBaselinePath();
 
@@ -104,16 +104,23 @@ class SnapshotShmClient {
 public:
     SnapshotShmClient() = default;
     ~SnapshotShmClient() { Close(); }
-    bool OpenOrCreate(bool create);
+    bool OpenOrCreate(bool create, const wchar_t* name = kShmName);
     void Close();
-    SharedSnapshotShm* Raw() { return _view; }
+    bool IsOpen() const { return _view != nullptr; }
+    void SetDaemon(HWND hwnd, bool admin);
+    void SetPanel(HWND hwnd);
+    void SetPanelClosedTick(ULONGLONG tick);
+    void SetAutoStartState(bool enabled);
     bool ReadCopy(SharedSnapshotShm& out) const;
     void WriteMouse(const MouseSnapshot& m);
+    void WriteMouseSetting(int dpi, int hz);
     void WriteMotherboard(const SystemSnapshot& s, bool fanManualOverride);
-    void ReadIntoSnapshot(SystemSnapshot& s) const;
+    bool ReadIntoSnapshot(SystemSnapshot& s) const;
+    static void DecodeMouse(const SharedSnapshotShm& src, MouseSnapshot& mouse);
 
 private:
     UniqueHandle _mapping;
+    UniqueHandle _writer;
     SharedSnapshotShm* _view = nullptr;
 };
 

@@ -82,19 +82,19 @@ static std::vector<HidDeviceInfo> EnumerateInternal(uint16_t vid, bool overlappe
     SP_DEVICE_INTERFACE_DATA iface = {};
     iface.cbSize = sizeof(iface);
     for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo, nullptr, &hidGuid, idx, &iface); idx++) {
+        // Most paths fit in the stack buffer. Avoid asking SetupAPI for the
+        // size of every device when only an unusually long path needs a retry.
         DWORD reqSize = 0;
-        SetupDiGetDeviceInterfaceDetailW(devInfo, &iface, nullptr, 0, &reqSize, nullptr);
-        if (reqSize == 0 || reqSize > 16384) continue;
-
-        uint8_t* rawBuf = stackBuf;
-        if (reqSize > sizeof(stackBuf)) {
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(stackBuf);
+        detail->cbSize = sizeof(*detail);
+        if (!SetupDiGetDeviceInterfaceDetailW(devInfo, &iface, detail, sizeof(stackBuf), &reqSize, nullptr)) {
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || reqSize <= sizeof(stackBuf) || reqSize > 16384)
+                continue;
             heapBuf.resize(reqSize);
-            rawBuf = heapBuf.data();
+            detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(heapBuf.data());
+            detail->cbSize = sizeof(*detail);
+            if (!SetupDiGetDeviceInterfaceDetailW(devInfo, &iface, detail, reqSize, nullptr, nullptr)) continue;
         }
-        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(rawBuf);
-        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (!SetupDiGetDeviceInterfaceDetailW(devInfo, &iface, detail, reqSize, &reqSize, nullptr))
-            continue;
 
         if (!ContainsAsciiI(detail->DevicePath, vidToken, (size_t)tokLen)) continue;
 

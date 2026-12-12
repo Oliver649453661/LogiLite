@@ -38,6 +38,10 @@ struct MouseSnapshot {
     bool hasBattery = false;
     int batteryPercent = 0;
     ChargingState chargingState = ChargingState::Unknown;
+    bool IsCharging() const {
+        return chargingState == ChargingState::Recharging || chargingState == ChargingState::AlmostFull ||
+               chargingState == ChargingState::SlowCharging;
+    }
 
     bool hasDpi = false;
     int currentDpi = 0;
@@ -172,6 +176,9 @@ struct AppConfig {
 
     AppConfig();
     void Normalize();
+    // Zero brightness is an off state. Explicitly turning lights back on must
+    // select a visible level even if a previous CLI call stored mode "Off".
+    void SetLightsEnabled(bool enabled, int restoreBrightness = 5);
     bool ResolveIsDarkTheme() const;
     bool Save(std::string& err);
     static AppConfig Load();
@@ -251,7 +258,7 @@ struct SharedFanRow {
 };
 
 struct SharedSnapshotShm {
-    uint32_t magic;        // 0x414F5232 ('CHC1')
+    uint32_t magic;        // 0x43484331 ('CHC1')
     uint32_t version;      // 1
     volatile LONG seq;     // seqlock counter (odd = writing, even = stable)
     uint32_t daemonPid;

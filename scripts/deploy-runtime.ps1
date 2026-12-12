@@ -1,130 +1,227 @@
+# Upgrade an already protected runtime. The GUI creates its ACL and task on first
+# use. A normal build never touches the elevated executable, config or baseline.
+[CmdletBinding()]
 param(
-    [string]$LogPath = ''
+    [string]$LogPath = '',
+    [switch]$VerifyHardware,
+    [switch]$CheckOnly,
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedHash,
+    [ValidatePattern('^\d{8}-\d{6}-\d{3}$')][string]$RunId = (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
 )
-
 $ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$source = Join-Path $root 'dist\CheCore.exe'
+$runtime = Join-Path $root 'runtime'
+$target = Join-Path $runtime 'CheCore.exe'
+$backup = Join-Path $runtime "backups\$RunId"
+$journal = Join-Path $backup 'deploy.log'
+$taskName = 'CheCore_AutoStart'
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+$sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+if ($ExpectedHash -and $sourceHash -ne $ExpectedHash) { throw 'Build changed since validation.' }
 
-$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$srcExe = Join-Path $root 'dist\CheCore.exe'
-$runtimeDir = Join-Path $root 'runtime'
-$dstExe = Join-Path $runtimeDir 'CheCore.exe'
-$bakExe = Join-Path $root 'dist\CheCore.runtime.bak'
-
-function Write-Log([string]$msg) {
-    Write-Host $msg
-    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
-        Add-Content -Path $LogPath -Value $msg -Encoding UTF8
+function Assert-Protected([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link at $Path" }
+    $acl = Get-Acl -LiteralPath $Path
+    $allowed = @('S-1-5-18','S-1-5-32-544')
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $allowed) { throw "Unexpected runtime owner at $Path" }
+    $writes = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+    $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $writes) -and
+            $rule.IdentityReference.Value -notin $allowed) { throw "Runtime is writable outside Administrators/SYSTEM: $Path" }
     }
 }
 
-if (-not (Test-Path $srcExe)) {
-    throw "Source binary not found: $srcExe"
-}
-
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator
-)
-if (-not $isAdmin) {
-    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
-    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
-        $argList += @('-LogPath', "`"$LogPath`"")
+function Get-LaunchTask {
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($task) {
+        if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute.Trim('"') -ine $target -or
+            $task.Actions[0].Arguments.Trim() -ne '--startup' -or $task.Principal.RunLevel -ne 'Highest') {
+            throw 'The scheduled task does not target this protected CheCore installation.'
+        }
     }
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -Wait -PassThru
-    exit $p.ExitCode
+    return $task
 }
 
+Assert-Protected $runtime
+Assert-Protected $target
+$task = Get-LaunchTask
+if ($CheckOnly) {
+    Write-Host "Preflight OK. Source $sourceHash, current $((Get-FileHash -LiteralPath $target).Hash)"
+    Write-Host "Runtime $runtime, scheduled task $($task.State), backup destination $backup"
+    return
+}
+
+if (!$admin) {
+    # Only the unelevated caller writes an optional user-chosen log path.
+    $params = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',"""$PSCommandPath""",
+                '-ExpectedHash',$sourceHash,'-RunId',$RunId)
+    if ($VerifyHardware) { $params += '-VerifyHardware' }
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $process = Start-Process -FilePath $ps -Verb RunAs -ArgumentList $params -WindowStyle Hidden -PassThru
+    $process.WaitForExit()
+    if (Test-Path -LiteralPath $journal) {
+        Get-Content -LiteralPath $journal -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+        if ($LogPath) { Copy-Item -LiteralPath $journal -Destination $LogPath -ErrorAction Stop }
+    }
+    if ($process.ExitCode -ne 0) { throw "Runtime upgrade failed ($($process.ExitCode)). Check $journal" }
+    if (!(Test-Path -LiteralPath $journal) -or (Get-FileHash -LiteralPath $target).Hash -ne $sourceHash) {
+        throw 'The elevated upgrade did not publish the verified executable.'
+    }
+    return
+}
+
+$backups = Split-Path -Parent $backup
+if (!(Test-Path -LiteralPath $backups)) { New-Item -ItemType Directory -Path $backups | Out-Null }
+Assert-Protected $backups
+New-Item -ItemType Directory -Path $backup | Out-Null
+Assert-Protected $backup
+
+function Write-DeployLog([string]$Message) {
+    $line = "$(Get-Date -Format 'HH:mm:ss.fff') $Message"
+    Write-Host $line
+    Add-Content -LiteralPath $journal -Value $line -Encoding UTF8
+}
+
+function Get-RuntimeProcesses {
+    Get-Process -Name CheCore -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $target }
+}
+
+function Get-DaemonId {
+    $hwnd = [CheCore.Deployment]::FindWindowW('CheCore_Daemon_Wnd',$null)
+    if ($hwnd -eq [IntPtr]::Zero) { return 0 }
+    [uint32]$ownerId = 0
+    [void][CheCore.Deployment]::GetWindowThreadProcessId($hwnd,[ref]$ownerId)
+    $ownerProcess = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+    if (!$ownerProcess -or $ownerProcess.Path -ine $target) { throw 'The active daemon belongs to a different installation.' }
+    return $ownerId
+}
+
+function Stop-Runtime {
+    $daemonId = Get-DaemonId
+    if ($daemonId) {
+        $hwnd = [CheCore.Deployment]::FindWindowW('CheCore_Daemon_Wnd',$null)
+        [uint32]$checkId = 0
+        [void][CheCore.Deployment]::GetWindowThreadProcessId($hwnd,[ref]$checkId)
+        if ($daemonId -ne $checkId -or
+            ![CheCore.Deployment]::PostMessageW($hwnd,0x800D,[IntPtr]::Zero,[IntPtr]::Zero)) {
+            throw 'Could not request a graceful shutdown.'
+        }
+    }
+    $until = [DateTime]::UtcNow.AddSeconds(15)
+    while (@(Get-RuntimeProcesses).Count) {
+        if ([DateTime]::UtcNow -gt $until) { throw 'Runtime is still busy. No process was force-stopped.' }
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+function Start-Runtime {
+    if ($task -and $task.State -ne 'Disabled') {
+        Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+    } else {
+        Start-Process -FilePath $target -ArgumentList '--elevated' -WorkingDirectory $runtime -WindowStyle Hidden
+    }
+    $until = [DateTime]::UtcNow.AddSeconds(12)
+    do {
+        Start-Sleep -Milliseconds 200
+        $newId = Get-DaemonId
+        if ($newId) { break }
+    } while ([DateTime]::UtcNow -lt $until)
+    if (!$newId) { throw 'New daemon did not register its window.' }
+    Start-Sleep -Milliseconds 3200
+    if ((Get-DaemonId) -ne $newId) { throw 'New daemon did not remain active.' }
+    $newProcess = Get-Process -Id $newId
+    $gfx = @($newProcess.Modules | Where-Object { $_.ModuleName -in @('d2d1.dll','dwrite.dll','windowscodecs.dll') })
+    Write-DeployLog "PID=$newId WS_KiB=$($newProcess.WorkingSet64/1KB) Private_KiB=$($newProcess.PrivateMemorySize64/1KB) Handles=$($newProcess.HandleCount) Graphics=$($gfx.Count)"
+}
+
+function Test-HardwareSnapshot([string]$Label) {
+    # Opt-in read-only measurements. Never call a setting or flash command here.
+    $output = & $target --bench-backend | Out-String
+    if ($LASTEXITCODE -ne 0 -or $output -notmatch 'MbColdProbe') { throw "Backend check failed ($Label)" }
+    [IO.File]::WriteAllText((Join-Path $backup "$Label.txt"),$output)
+    foreach ($text in ($output -split '\r?\n')) {
+        if ($text -match '^(MouseColdProbe|MouseWarmPoll|MbColdProbe|MbWarmPoll|FullWarmParallel)') {
+            Write-DeployLog "$Label $text"
+        }
+    }
+}
+
+$replaced = $false
+$restart = $false
+$staged = Join-Path $backup 'incoming.exe'
+$previous = Join-Path $backup 'CheCore.exe'
 try {
-    if (-not [string]::IsNullOrWhiteSpace($LogPath) -and (Test-Path $LogPath)) {
-        Remove-Item -Path $LogPath -Force -ErrorAction SilentlyContinue
-    }
-
-    Write-Log "DEPLOY_START: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-
-    # 1. Identify exact running runtime\CheCore.exe PIDs (never kill by broad pattern)
-    $runningPids = @(
-        Get-CimInstance Win32_Process -Filter "Name='CheCore.exe'" |
-        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $dstExe) } |
-        Select-Object -ExpandProperty ProcessId
-    )
-
-    if ($runningPids.Count -gt 0) {
-        Write-Log "OLD_PIDS=$($runningPids -join ',')"
-
-        # Send graceful WM_APP_EXIT_DAEMON (WM_APP + 13 = 0x800D) to remove tray icon cleanly
-        Add-Type -TypeDefinition @"
+    Write-DeployLog "START $backup"
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class Win32Graceful {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
-    [DllImport("user32.dll")]
-    public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+namespace CheCore {
+    public static class Deployment {
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        public static extern IntPtr FindWindowW(string cls, string name);
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+        [DllImport("user32.dll")]
+        public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    }
 }
-"@
-        $hwnd = [Win32Graceful]::FindWindowW('CheCore_Daemon_Wnd', $null)
-        if ($hwnd -ne [IntPtr]::Zero) {
-            [void][Win32Graceful]::PostMessageW($hwnd, 0x800D, [IntPtr]::Zero, [IntPtr]::Zero)
-        }
-
-        $deadline = (Get-Date).AddSeconds(4)
-        while ((Get-Date) -lt $deadline) {
-            $still = @($runningPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-            if ($still.Count -eq 0) { break }
-            Start-Sleep -Milliseconds 120
-        }
-
-        foreach ($pidToStop in $runningPids) {
-            if (Get-Process -Id $pidToStop -ErrorAction SilentlyContinue) {
-                Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue
-            }
-        }
-        Start-Sleep -Milliseconds 250
+'@
+    $oldId = Get-DaemonId
+    $oldHash = (Get-FileHash -LiteralPath $target).Hash
+    Copy-Item -LiteralPath $source -Destination $staged
+    Assert-Protected $staged
+    if ((Get-FileHash -LiteralPath $staged).Hash -ne $sourceHash) { throw 'Candidate hash changed during staging.' }
+    Write-DeployLog "OLD_PID=$oldId OLD_HASH=$oldHash"
+    if ($VerifyHardware) { Test-HardwareSnapshot 'before' }
+    Stop-Runtime
+    $restart = [bool]$oldId
+    # The daemon and the panel have flushed pending saves. Back up the final
+    # state before replacing anything. Leave the actual JSON files in place.
+    $saved = @{}
+    foreach ($name in @('CheCore.exe','config.json','bios_baseline.json')) {
+        $file = Join-Path $runtime $name
+        if (!(Test-Path -LiteralPath $file)) { continue }
+        $copy = Join-Path $backup $name
+        Copy-Item -LiteralPath $file -Destination $copy
+        $saved[$name] = (Get-FileHash -LiteralPath $file).Hash
+        if ($saved[$name] -ne (Get-FileHash -LiteralPath $copy).Hash) { throw "Backup mismatch for $name" }
+        Write-DeployLog "BACKUP_OK $name"
     }
-
-    # 2. Backup previous runtime binary and copy new dist binary
-    if (Test-Path $dstExe) {
-        Copy-Item -Path $dstExe -Destination $bakExe -Force
-    }
-    Copy-Item -Path $srcExe -Destination $dstExe -Force
-
-    # 3. Verify SHA-256 parity
-    $srcHash = (Get-FileHash -Path $srcExe -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash -Path $dstExe -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        throw "Hash mismatch after copy: src=$srcHash dst=$dstHash"
-    }
-    Write-Log "SHA256_OK=$dstHash"
-
-    # 4. Launch upgraded elevated daemon detached via scheduled task (avoids parent job-object lock)
-    $taskOk = $false
-    try {
-        & schtasks.exe /Run /TN "CheCore_AutoStart" | Out-Null
-        if ($LASTEXITCODE -eq 0) { $taskOk = $true }
-    } catch {}
-    if (-not $taskOk) {
-        Start-Process -FilePath $dstExe -ArgumentList '--elevated' -WorkingDirectory $runtimeDir
-    }
-    Start-Sleep -Milliseconds 1800
-
-    $newProcs = @(
-        Get-CimInstance Win32_Process -Filter "Name='CheCore.exe'" |
-        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $dstExe) }
-    )
-    if ($newProcs.Count -eq 0) {
-        throw "New runtime\CheCore.exe process did not stay running after launch."
-    }
-
-    foreach ($np in $newProcs) {
-        $gp = Get-Process -Id $np.ProcessId -ErrorAction SilentlyContinue
-        if ($gp) {
-            $wsKb = [math]::Round($gp.WorkingSet64 / 1KB, 1)
-            $privKb = [math]::Round($gp.PrivateMemorySize64 / 1KB, 1)
-            Write-Log "NEW_PID=$($gp.Id) WS_KB=$wsKb PRIVATE_KB=$privKb HANDLES=$($gp.HandleCount)"
+    if ($saved['CheCore.exe'] -ne $oldHash) { throw 'The runtime was changed by another deployment.' }
+    [IO.File]::Replace($staged,$target,(Join-Path $backup 'replace.tmp'))
+    $replaced = $true
+    Assert-Protected $target
+    if ((Get-FileHash -LiteralPath $target).Hash -ne $sourceHash) { throw 'Replacement hash mismatch.' }
+    Write-DeployLog "NEW_HASH=$sourceHash"
+    Start-Runtime
+    if ($VerifyHardware) { Test-HardwareSnapshot 'after' }
+    foreach ($name in @('config.json','bios_baseline.json')) {
+        if ($saved.ContainsKey($name)) {
+            $same = $saved[$name] -eq (Get-FileHash -LiteralPath (Join-Path $runtime $name)).Hash
+            Write-DeployLog "UNCHANGED $name=$same"
         }
     }
-    Write-Log "DEPLOY_OK"
-    exit 0
+    if (!(Get-DaemonId)) { throw 'Runtime exited during verification.' }
+    Write-DeployLog 'DEPLOY_OK'
+    Remove-Item -LiteralPath (Join-Path $backup 'replace.tmp') -Force -ErrorAction SilentlyContinue
 } catch {
-    Write-Log "DEPLOY_ERR: $($_.Exception.Message)"
-    exit 1
+    $reason = $_.Exception.Message
+    Write-DeployLog "DEPLOY_ERROR $reason"
+    if ($replaced) {
+        Stop-Runtime
+        if ((Get-FileHash -LiteralPath $previous).Hash -ne $oldHash) { throw 'Original backup failed verification.' }
+        $rollback = Join-Path $backup 'rollback.tmp'
+        Copy-Item -LiteralPath $previous -Destination $rollback
+        [IO.File]::Replace($rollback,$target,(Join-Path $backup 'failed.exe'))
+        Write-DeployLog 'OLD_BINARY_RESTORED'
+    }
+    if ($restart -and !(Get-DaemonId)) { Start-Runtime }
+    throw $reason
+} finally {
+    if ($LogPath) { Copy-Item -LiteralPath $journal -Destination $LogPath }
 }

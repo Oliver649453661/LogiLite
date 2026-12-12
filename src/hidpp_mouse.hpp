@@ -36,7 +36,7 @@ private:
     std::mutex _sync;
     std::wstring _cachedPath;
     UniqueHandle _cachedHandle;
-    ULONGLONG _lastVerifiedTick = 0;
+    bool _batchDisabled = false;
     uint16_t _cachedPid = 0;
     uint8_t _cachedDevIdx = 0;
     std::map<uint16_t, uint8_t> _featureMap;
@@ -62,10 +62,11 @@ private:
     void InvalidateConnectionLocked();
     uint8_t GetFeatureLocked(HANDLE h, uint16_t featureId);
     std::string ReadDeviceNameLocked(HANDLE h, uint8_t devIdx);
-    bool ReadBatteryLocked(HANDLE h, MouseSnapshot& snap);
-    void ReadDpiLocked(HANDLE h, MouseSnapshot& snap);
-    void ReadReportRateLocked(HANDLE h, MouseSnapshot& snap);
-    void ReadOnboardInfoLocked(HANDLE h, MouseSnapshot& snap);
+    bool ReadLiveBatchLocked(HANDLE h, uint8_t (&replies)[4][20]);
+    bool ReadBatteryLocked(HANDLE h, MouseSnapshot& snap, const uint8_t* live);
+    void ReadDpiLocked(HANDLE h, MouseSnapshot& snap, const uint8_t* live);
+    void ReadReportRateLocked(HANDLE h, MouseSnapshot& snap, const uint8_t* live);
+    void ReadOnboardInfoLocked(HANDLE h, MouseSnapshot& snap, const uint8_t* live);
     bool ReadSectorLocked(HANDLE h, uint8_t fOb, uint16_t sectorId, int sectorSize, std::vector<uint8_t>& out);
     bool TrySetOnboardDpiIndexForValueLocked(HANDLE h, int dpi);
     bool CommandLocked(HANDLE h, uint8_t devIdx, uint8_t featIdx, uint8_t fnId,

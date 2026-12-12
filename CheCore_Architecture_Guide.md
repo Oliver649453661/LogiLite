@@ -1,45 +1,77 @@
-# CheCore Native C++20 Architecture Guide
+# CheCore 原生架构与维护指南
 
-本文档记录 **CheCore** 纯原生 C++20 零驱动硬件控制中心（整合 Logitech HID++ 2.0 鼠标 + Gigabyte 主板灯/风扇 + DDR5 内存灯）的双角色极简内存架构、硬件协议、无损性能优化、Liquid Glass 渲染管线与安全护栏。
+CheCore 是一个 C++20 单文件 Windows 程序。默认入口运行托盘，用户打开界面时启动同一文件的 `--panel` 进程。鼠标、温度、灯光均可独立缺失。真实面板不会使用示例数值填补缺失的读数。
 
-## 1. 双角色单可执行文件架构
+## 进程与状态
 
-整个工程采用 `-std=c++20 -O3 -flto=auto -fno-rtti -static` 静态编译为单个可执行文件（`dist\CheCore.exe`，~910 KB），静态导入表（IAT）仅链接最底层 8 个系统库（`kernel32 / user32 / gdi32 / shell32 / advapi32 / hid / setupapi / psapi`），在运行期按需拆分两种进程角色：
+| 入口 | 生命周期与职责 |
+| --- | --- |
+| 默认启动、`--startup` | `TrayDaemon` 维护通知区图标、右键菜单、电量提醒和单实例事件。`--startup` 根据配置启动一次性应用助手。 |
+| `--panel` | 读取配置和共享快照，先显示首帧，再启动两条硬件队列。关闭时先撤下窗口，再排空已接受的写入、保存配置并释放资源。 |
+| `--apply-saved`、`--refresh-mb`、`--restore-safe` | 处理启动恢复、主板强制刷新、退出时恢复硬件自主温控。 |
+| `--render-preview`、`--bench-ui` | 使用内存样例及真实绘图管线。跳过用户配置、共享内存和硬件访问。 |
+| `--probe`、`--bench-backend` | 访问实机。权限不足、设备休眠和无线信号均会影响结果。`--diag-ram` 另含写入操作，不属于只读探测。 |
 
-1. **常驻微守护进程（默认启动 / `--startup`）**：
-   - 绝不加载 `d2d1.dll`、`dwrite.dll`、`dwmapi.dll`、`windowscodecs.dll`、`ole32.dll`、`oleaut32.dll`、WMI 或任何托管运行时。
-   - 使用 4×4 超采样解析 SDF 软光栅直接生成托盘鼠标电量 `HICON`（按签名脏检测防冗余图标重绘），主消息循环通过 `MsgWaitForMultipleObjects` 零额外线程监听 `Local\CheCore_ShowFlyout_Event`，单条 64 KB 栈 Win32 线程低频轮询 HID++ 2.0 鼠标电量并首次缓存计划任务自启状态到共享内存；面板打开期间自动避让后台鼠标轮询。
-   - 实测常驻占用：**`Working Set ≈ 280 KB`，`Private ≈ 2.07 MB`，重型 DLL = 0**。
-2. **瞬态液态毛玻璃面板进程（`--panel`，及 `--apply-saved` / `--refresh-mb` / `--restore-safe` / CLI）**：
-   - 点击托盘图标时由守护进程通过 `AllowSetForegroundWindow` 拉起，以 `Local\CheCore_Panel_Mutex` 防重入。首帧直接从 `Local\CheCore_Snapshot_Shm` 渲染（含缓存的 `autoStartState`，无需阻塞运行 `schtasks.exe`）。
-   - 采用单一 `ID2D1DCRenderTarget(D2D1_RENDER_TARGET_TYPE_SOFTWARE)` 永久绑定 `224 px` 固定瓦片 DIB（彻底规避重复 `BindDC` 导致的 `D3D10Warp` 暂存堆增长与 WIC/COM 依赖），配合 18 组预缓存光学渐变笔刷、`IconGeometryCache`、256 槽 O(1) 哈希 `TextLayoutCache` 与 16 字形 `MonoDigitFontCache`，以及直接像素光标闪烁与像素移位滚动。
-   - 空闲后执行两级内存回收：`1.5s` 释放 RenderTarget 并裁剪工作集（`~196 KB WS`，`<5 ms` 唤醒）；`30s` 深度休眠卸载 `d2d1.dll` / `dwrite.dll`（`~192 KB WS`，`GfxDlls = NONE`）。失焦或按 `Esc` 立即关闭窗口、同线程释放 WMI COM、排空硬件队列并退出，100% 归还系统内存。
+### 常驻路径
 
-## 2. 源码模块布局（`src/` & `scripts/`）
+`src/tray_daemon.cpp` 使用 `MsgWaitForMultipleObjects` 同时等待 Win32 消息和 `Local\CheCore_ShowFlyout_Event`。鼠标工作线程的栈预留为 64 KiB，默认 45 秒轮询一次。面板打开时让出周期鼠标查询。`TaskbarCreated`、任务栏主题变化和显示器设置变化会更新图标。位于 `src/tray_icon.cpp` 的光栅化器以四倍横向、四倍纵向采样生成预乘 BGRA 像素。正常、低电量、充电、离线与无电量信息分别处理。
 
-| 文件 | 职责 |
-| :--- | :--- |
-| `types.hpp` | 全量硬件快照、`AppConfig` 与 `#pragma pack(push, 4)` 跨进程 Seqlock 共享内存结构 `SharedSnapshotShm`（Magic `'CHC1'`，含 `autoStartState` 缓存与 `fanManualOverrideActive` 动态状态）。 |
-| `util.hpp` / `util.cpp` | UTF-8/UTF-16 转换、零依赖递归下降 JSON 解析/序列化、缓存 `IsAdministrator()`/`GetExeDir()`、`Local\CheCore_Config_Mutex` + `ReplaceFileW` 原子配置落盘与损坏备份、管理员 ACL 加固的 `runtime\CheCore.exe` 计划任务 `CheCore_AutoStart` 校验、`SnapshotShmClient` 与 `TrimProcessMemory()`。 |
-| `native_hid.hpp` / `native_hid.cpp` | 统一 Win32 HID 传输：同步 Feature Report（`VID_048D` 主板灯）与异步 Overlapped Interrupt Report（`VID_046D` 罗技 HID++ 2.0 20B 长报文，按 `OVERLAPPED` 精准 `CancelIoEx`），复用线程本地 `Event` 消除句柄抖动，并在枚举阶段按 `vid_` 字符串预过滤。 |
-| `hidpp_mouse.hpp` / `hidpp_mouse.cpp` | 罗技 HID++ 2.0 客户端：跨进程 `Local\CheCore_Mouse_Hid_Mutex` 防护、持久句柄免多余 Ping、LIGHTSPEED 静止态二次 Ping 唤醒、单包 Slot 1 头部缓存、统一电量（`0x1004/0x1000/0x1001`）、DPI（`0x2201` + `0x8100 fn12`）、回报率（`0x8060`）与带 CRC16-CCITT 全扇区回读校验的板载槽 1 烧录（`0x8100`）。 |
-| `it5702_rgb.hpp` / `it5702_rgb.cpp` | 技嘉 `IT5701/IT5702` 64 字节 HID Feature Report 灯控：持久句柄、状态去重跳过、4 次重试校验 `0xCC` 与 `"IT"` 固件签名、8 区域 `0x20..0x27` 写色、`0x28` 应用、显式 `0x5E` 写入闪存与瞬态重试。 |
-| `acpi_wmi.hpp` / `acpi_wmi.cpp` | 动态加载 COM/WMI 的 BIOS 原生 `root\wmi -> GSA1_ACPIMethod` 桥接：同线程 COM 亲和退出（`ShutdownOnCurrentThread()`）、`NtQuerySystemInformation(3)` 亚微秒启动会话 ID、预缓存 BSTR/方法输入实例与 `IWbemObjectAccess` 属性句柄直写、`PIOWrite8` 免输出对象；Fail-Closed 全局总线互斥锁（`Global\Access_ISABUS.HTP.Method` / `Global\Access_SMBUS.HTP.Method`），严格校验 `SMBWriteByte/Word == 1` 并拦截 SPD/PMIC 写地址。 |
-| `fan_controller.hpp` / `fan_controller.cpp` | `ITE IT8689E` 温控与 6 路风扇管理：RAII `ScopedPnpExit` 与 `EcBankSession` 追踪式 Bank 切换、同启动周期 `bios_baseline.json` 快速附着、30s 寄存器状态缓存（常规遥测仅 ~24 次 WMI RPC）、保存/恢复 Bank 2/3 Extra Vectors、保留 `Bank 2 0x1C` 低 4 位硬件平滑时钟并强制清 `sg+4` bit7 + 回读校验、多通道失败自动回滚、`CPU/CPU OPT/Pump` 仅允许硬件自主曲线（`>=25%`, `FullTemp<=80°C`）与 `RestoreSafeOnExit()`。 |
-| `ram_rgb.hpp` / `ram_rgb.cpp` | DDR5 `ENE 6K5830`（`GSA1` Bus `2`，`0x71/0x73`）内存灯控：无 `QuickProbe` 安全识别 `AUDA0-E6K5`、`0x1C02` 读灯珠数、状态去重、白名单寄存器与 SPD（`0x50..0x57`）/PMIC（`0x48..0x4F`）硬拦截、栈缓冲逐字节 `SMBWriteWord(0x00)` + `SMBWriteByte(0x01)` 与 `R,B,G` 线序映射。 |
-| `hardware_hub.hpp` / `hardware_hub.cpp` | 统一硬件协调器：鼠标与主板并行探测（`ReadFullSnapshot`）、主板 USB HID 与内存 SMBus 双总线并行刷灯（`ApplyLighting`）、`ShutdownWmi()` 同线程收尾与 `--probe` JSON 诊断汇总。 |
-| `tray_icon.hpp` / `tray_icon.cpp` | 零 GDI+/D2D 依赖的 4×4 超采样解析 SDF 软光栅托盘电池图标生成器（自动适配任务栏深/浅主题）。 |
-| `tray_daemon.hpp` / `tray_daemon.cpp` | 极简常驻守护进程：`WM_TASKBARCREATED` 重建、`WM_SETTINGCHANGE` 实时切图标、安全 `WM_TIMER` 2.2s 休眠恢复、`WM_ENDSESSION` 安全风扇恢复、原生右键快捷菜单与瞬态 `--panel` 调度。 |
-| `d2d_icons.hpp` | 19 枚统一 24×24 网格 Direct2D 双层矢量图标与预构建几何缓存（`IconGeometryCache`，零 Emoji）。 |
-| `d2d_panel.hpp` / `d2d_panel.cpp` | Windows 11 DWM Acrylic 与旧系统分层窗口，固定瓦片 Direct2D 渲染、阻尼弹簧物理动效、乐观状态与代次防回盖、局部脏区动画保护、两级空闲休眠、自绘 `#HEX`/DPI 输入框、HiDPI PNG 导出与 `--bench-ui`。 |
-| `main.cpp` / `resource.rc` / `CheCore.manifest` | Per-Monitor DPI v2、单实例优先唤起、`--wait-pid` 提权交接及全套 CLI 与基准工具。 |
-| `scripts/deploy-runtime.ps1` | 管理员 UAC 安全部署脚本：向常驻进程发送 `WM_APP_EXIT_DAEMON` 优雅退出、备份旧版、校验 `SHA-256` 替换 `runtime\CheCore.exe` 并通过计划任务脱离父 Job Object 拉起。 |
-| `scripts/generate-icon.ps1` | 生成 Che 家族 PC 硬件驱动多分辨率图标（`assets/CheCore.ico` 16–256px + `assets/CheCore.png` 512px）。 |
+托盘不静态链接 Direct2D、DirectWrite、DWM、WIC 或 WMI。面板和硬件助手按需解析系统函数。`scripts/check.ps1` 检查 PE 导入表，部署脚本另查实际进程模块。系统注入或第三方软件加载的 DLL 可能随机器变化。
 
-## 3. 并发、线程亲和与安全不变量
+### 共享快照与配置
 
-1. **零第三方内核驱动**：全程仅调用 Win32 HID API 与技嘉主板出厂 BIOS 自带 ACPI WMI 方法。
-2. **总线隔离、跨进程互斥与 Fail-Closed**：`--panel` 内主板 `GSA1` 写队列与鼠标 USB HID 写队列完全隔离串行；ISA/SMBus 总线拿不到系统锁时直接中止；多进程访问罗技接收器统一经 `Local\CheCore_Mouse_Hid_Mutex` 串行保护。
-3. **COM 线程亲和安全**：`AcpiWmiBridge` 严禁跨线程释放 WMI 代理或调用 `CoUninitialize()`；`MbWorkerLoop()` 退出前必须同线程执行 `ShutdownWmi()`，杜绝面板关闭时 `0xC0000005` 闪退。
-4. **散热红线与退出保护**：`CPU / CPU OPT / Pump` 严禁定速，`sg+4` 强制清 bit7 并做回读校验；若会话内曾对机箱风扇启用过定速，守护进程退出或系统关机（`WM_ENDSESSION`）时自动调用 `--restore-safe` 恢复硬件自主温控曲线。
-5. **提权自启防篡改**：`HIGHEST` 计划任务 `CheCore_AutoStart` 强制指向仅 `SYSTEM/Administrators` 可写的 `runtime\CheCore.exe`，并在注册前后执行 NTFS DACL 与计划任务 XML 双重校验。
+- `src/types.hpp` 定义固定大小的 `SharedSnapshotShm`，映射名为 `Local\CheCore_Snapshot_Shm`。当前 Magic 为 `0x43484331`、版本为 1。变更结构布局时需要处理旧版本共存。
+- `src/util.cpp` 用命名互斥锁串行化写者，写前后更新 `seq`。读者先尝试复制偶数且前后一致的快照，竞争时短暂等待写锁。禁止在写锁内访问硬件或磁盘。鼠标设置成功后可只更新已确认的 DPI 或回报率。
+- `config.json` 由 `AppConfig` 加载和归一化。保存使用配置锁、同目录临时文件、完整长度检查与原子替换。损坏内容会留副本。`bios_baseline.json` 是本次启动的寄存器基线，不能把另一台机器或另一次启动的文件作为当前基线。
+- 配置变化和单纯的遥测变化使用不同的托盘通知。只有配置变化需要重新读取 JSON。保留磁盘原子性并不能解决多个独立配置编辑器的逻辑冲突，避免同时从多个入口调整设置。
+
+## 界面源码
+
+| 文件 | 调整位置 |
+| --- | --- |
+| `src/d2d_panel.hpp`、`src/d2d_panel.cpp` | 面板状态、几何测量、动画、分块绘制、局部更新、滚动和窗口呈现 |
+| `src/panel_layout.hpp` | 布局尺寸、深浅调色板、预设、计时器和页面标识 |
+| `src/panel_pages.cpp` | 固定标题和底栏、鼠标页、风扇通道、曲线抽屉、灯光与确认框 |
+| `src/panel_painter.hpp`、`src/panel_widgets.cpp` | 绘图上下文、文本、分段选择、开关、输入框、滑块和色块 |
+| `src/d2d_icons.hpp`、`src/panel_art.cpp` | 24 单位图标与 100 单位设备插图，几何资源在工厂生命周期内复用 |
+| `src/panel_graphics.cpp` | 图形库动态加载、DWM 背景、DIB、字形与文本缓存、光标、WIC 导出 |
+| `src/panel_input.cpp`、`src/panel_window.cpp` | 点击和键盘分发、拖动撤销、视口跟随、窗口消息、DPI 和进程退出 |
+| `src/panel_workers.cpp`、`src/panel_state.hpp` | 设备队列、结果回传、代次校验、可见状态比较和配置保存 |
+| `src/panel_diagnostics.cpp`、`tests/native_tests.cpp` | 离线样例、微基准、像素检查、隐藏窗口与共享内存并发测试 |
+
+### 绘制和休眠
+
+1. Win11 优先使用 DWM 临时窗口背景，不支持时回退到分层窗口。内容使用 DIP 布局，点击区域、光标、键盘焦点和滚动共用 `Layout`。小屏幕保持顶部导航和底栏固定。
+2. 软件 `ID2D1DCRenderTarget` 常驻绑定到一张最高 112 像素的分块 DIB。只将请求矩形的像素复制到完整后备 DIB。首块登记整页的点击区域，后续块仅绘图。文字绘制保持固定横向原点，禁用逐块基线取整。
+3. 文本布局使用 256 槽哈希索引和最多 160 个布局。数字缓存覆盖四种字号，每种 16 个字符。光标绘制在完整后备 DIB 上，闪烁只复用和还原光标下方的像素。
+4. DWM 下滚动先搬移视口内的像素，再绘制露出的条带。短窗口首次离开顶部时可缓存最多 512 KiB 的设备插图区域。内容改变、图形资源释放或重新布局时失效。动画和浮层期间使用常规重绘。
+5. 默认约 1.5 秒无交互后释放绘图目标并裁剪工作集，约 30 秒后释放工厂及图形库。输入焦点、硬件更新和动画可能延后休眠。软休眠、深度休眠和关闭进程是三个不同状态。
+
+### 操作与反馈
+
+进入散热页时立即读取主板，随后按 `PollIntervalSeconds` 轮询。灯光页以 15 秒间隔检查主板，鼠标页停止周期主板查询。面板中的鼠标刷新周期为 15 秒。手动刷新会强制重新检测两组设备。
+
+主板与鼠标分别通过事件唤醒独立工作线程，空闲时不做定时空转。连续 DPI 请求只合并相邻操作，普通灯效预览也可合并。显式写入闪存的请求保留确认时的内容。风扇改动和面板回报率先提供即时反馈，硬件确认成功后再保存。早期轮询结果不能覆盖较新的编辑。主板线程结束前必须在原线程调用 `ShutdownWmi()`。
+
+## 硬件边界
+
+- **鼠标**　`src/native_hid.cpp` 负责设备枚举和可取消的重叠 I/O。`src/hidpp_mouse.cpp` 使用 `Local\CheCore_Mouse_Hid_Mutex` 保护整个事务，超时即返回。已验证的 `046D:C547` 无线接收器可以连续请求电量、DPI、回报率和板载模式。按设备、功能与请求标识匹配响应，缺失或异常时回退到逐项读取。写命令始终串行。板载 S1 仅支持格式 `0x04` 和 255/256 字节扇区，校验原始 CRC16-CCITT，写后逐字节回读。
+- **主板灯**　`src/it5702_rgb.cpp` 使用 64 字节 HID Feature Report，先验证固件签名，分区写入后再应用。显式保存才会发出 `0x5E`。`src/hardware_hub.cpp` 允许 USB 灯控与内存灯总线并行，创建的线程必须先结束才能回收任务对象。
+- **主板接口**　`src/acpi_wmi.cpp` 动态加载 COM/WMI 并访问 `root\wmi` 下的 `GSA1_ACPIMethod`。ISA 和 SMBus 锁获取失败时停止操作。启动标识每次都查询内核，仅在启动时间和时区偏移一致时复用格式化结果。
+- **风扇**　`src/fan_controller.cpp` 管理 IT8689E。保留 Bank 2 的硬件平滑设置，清除 `sg+4` 的 bit 7 并回读。CPU、CPU OPT 和 Pump 不允许定速，曲线下限 25%，满速温度上限 80°C。没有可信基线时禁用 BIOS 恢复。存在定速通道时，正常退出会尝试恢复硬件温控。强制杀进程或断电不能保证执行该流程。
+- **内存灯**　`src/ram_rgb.cpp` 识别 ENE 6K5830，仅写允许的寄存器。禁止写入 SPD 地址 `0x50–0x57` 与 PMIC 地址 `0x48–0x4F`。SMBWrite 返回 1 才表示成功。
+
+## 验证与发布
+
+```powershell
+.\scripts\generate-icon.ps1          # 生成 512 px PNG 和九档 ICO
+.\scripts\check.ps1 -UpdatePreviews  # 构建并检查，刷新仓库中的九张示例图
+.\scripts\check.ps1 -SkipBuild       # 对已有 EXE 和测试程序重新检查
+.\scripts\benchmark.ps1 -Baseline 'D:\path\to\previous\CheCore.exe' -Rounds 9
+```
+
+`check.ps1` 使用独立的测试入口，覆盖 96、120、144、168、192、240 DPI，深浅主题、三个页面和四组状态，共 144 组布局。对照整帧、移动分块边界和往返滚动，另检查输入、权限、关键通道、鼠标操作顺序、共享快照、托盘像素与真实隐藏窗口的动画和休眠。不会执行实际刷写。
+
+基准脚本把两个 EXE 放入独立目录，每轮交换顺序。`-Backend` 另外访问实机。鼠标未连接时保留原始日志，不将读数缺失当作较低延迟。基准不比较旧版本被编译器消除的状态比较循环。不要将 `dist`、`runtime`、本地日志、探测记录、配置或基线提交到 Git。
+
+管理员部署只针对已有、受保护的 `runtime`。用 `.\scripts\deploy-runtime.ps1 -CheckOnly` 查看计划，确认可短暂重启后运行升级脚本。按时间戳备份，校验文件哈希、权限和进程，必要时回滚二进制。计划任务的路径、权限或所有者异常时，先核实安装来源。

@@ -220,6 +220,17 @@ bool QueryKernelBootSessionId(std::string& out) {
 
     LONGLONG localFt64 = info.bootTime.QuadPart - info.timeZoneBias.QuadPart;
     if (localFt64 <= 0) return false;
+    // Query the kernel every time so a clock or timezone change is observed.
+    // Only reuse the CIM string formatted from exactly the same input values.
+    struct BootStamp {
+        LONGLONG time = 0, bias = 0;
+        char text[48]{};
+    };
+    thread_local BootStamp cached;
+    if (cached.time == localFt64 && cached.bias == info.timeZoneBias.QuadPart) {
+        out = cached.text;
+        return true;
+    }
     FILETIME ft;
     ft.dwLowDateTime = (DWORD)(localFt64 & 0xFFFFFFFFULL);
     ft.dwHighDateTime = (DWORD)((ULONGLONG)localFt64 >> 32);
@@ -231,11 +242,11 @@ bool QueryKernelBootSessionId(std::string& out) {
     char sign = tzMin >= 0 ? '+' : '-';
     if (tzMin < 0) tzMin = -tzMin;
 
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "%04u%02u%02u%02u%02u%02u.%06lld%c%03d",
-                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
-                  (long long)usec, sign, tzMin);
-    out = buf;
+    cached.time = localFt64;
+    cached.bias = info.timeZoneBias.QuadPart;
+    std::snprintf(cached.text, sizeof(cached.text), "%04u%02u%02u%02u%02u%02u.%06lld%c%03d", st.wYear, st.wMonth,
+                  st.wDay, st.wHour, st.wMinute, st.wSecond, (long long)usec, sign, tzMin);
+    out = cached.text;
     return true;
 }
 
